@@ -41,13 +41,27 @@ Metrics run(const Options& opts, const JobFactory& factory) {
     window = std::max<unsigned long>(window, concurrency);
     window = std::min<unsigned long>(window, count);
 
+    // Back-pressure: cap how many jobs may be admitted but not yet past their solve. Server-issued
+    // challenges (mCaptcha config, Anubis challenge) start a TTL clock, so prefetching more of them
+    // than a slow solver can drain before expiry just wastes them. 0 = unlimited (no back-pressure;
+    // best for the network-bound regime, where solves are instant and nothing expires). When set,
+    // keep it >= solve threads so the solver pool never starves.
+    unsigned long max_pending = opts.max_pending_solves;
+    if (max_pending != 0)
+        max_pending = std::max<unsigned long>(max_pending, solve_threads);
+
     std::mutex mtx;
     std::condition_variable cv;
     std::deque<Job*> netQ;    // jobs whose next stage is Request
     std::deque<Job*> solveQ;  // jobs whose next stage is Solve
-    std::unordered_map<Job*, std::unique_ptr<Job>> live; // owns in-flight jobs
+    struct LiveJob {
+        std::unique_ptr<Job> job;
+        bool presolve; // counts toward `before_solve` until the job solves or fails pre-solve
+    };
+    std::unordered_map<Job*, LiveJob> live; // owns in-flight jobs
     unsigned long launched = 0;
     unsigned long completed = 0;
+    unsigned long before_solve = 0; // admitted jobs that have not yet finished their solve step
 
     // --- helpers that must be called with `mtx` held ---------------------------------------
 
@@ -60,17 +74,24 @@ Metrics run(const Options& opts, const JobFactory& factory) {
         m.request_elapsed_sum += p->network_seconds;
         if (!p->success && opts.verbose && !p->error.empty())
             std::cerr << std::format("[{} #{}] {}", opts.label, m.attempted, p->error) << std::endl;
-        live.erase(p);
+        auto it = live.find(p);
+        if (it != live.end()) {
+            if (it->second.presolve && before_solve > 0) // failed before (or at) its solve step
+                before_solve--;
+            live.erase(it);
+        }
         completed++;
     };
 
     auto topUp = [&]() {
-        while (launched < count && live.size() < window) {
+        while (launched < count && live.size() < window &&
+               (max_pending == 0 || before_solve < max_pending)) {
             std::unique_ptr<Job> job = factory();
             Job* p = job.get();
-            live.emplace(p, std::move(job));
+            live.emplace(p, LiveJob{std::move(job), true});
             netQ.push_back(p);
             launched++;
+            before_solve++;
         }
     };
 
@@ -182,13 +203,23 @@ Metrics run(const Options& opts, const JobFactory& factory) {
                 std::lock_guard<std::mutex> lk(mtx);
                 m.solves++;
                 m.solve_seconds += busy;
+                m.hashes += p->solve_hashes;
                 if (failed) {
                     p->success = false;
                     p->error = err;
                     finish(p);
                     topUp();
                 } else {
+                    // Solve done: this job no longer counts against the prefetch cap, which lets
+                    // topUp admit a replacement as the solver drains.
+                    auto it = live.find(p);
+                    if (it != live.end() && it->second.presolve) {
+                        it->second.presolve = false;
+                        if (before_solve > 0)
+                            before_solve--;
+                    }
                     route(p);
+                    topUp();
                 }
             }
             cv.notify_all();
@@ -222,6 +253,17 @@ void Metrics::print(std::ostream& os) const {
     const double solver_util = wall_seconds > 0 ? solve_seconds / (wall_seconds * solve_threads) : 0.0;
     const double net_util = wall_seconds > 0 ? net_busy_seconds / wall_seconds : 0.0;
 
+    // Hash rate per solver-busy-second: for the GPU (one solver thread) this is the effective
+    // device hash rate; for the CPU pool it is the per-thread rate. Based on the winning nonce,
+    // so it is approximate (a lower bound) for the parallel GPU search.
+    const double hashrate = solve_seconds > 0 ? static_cast<double>(hashes) / solve_seconds : 0.0;
+    auto humanRate = [](double r) {
+        if (r >= 1e9) return std::format("{:.2f} GH/s", r / 1e9);
+        if (r >= 1e6) return std::format("{:.2f} MH/s", r / 1e6);
+        if (r >= 1e3) return std::format("{:.2f} kH/s", r / 1e3);
+        return std::format("{:.0f} H/s", r);
+    };
+
     os << "\n==================== results ====================\n";
     os << std::format("accesses      : {} ok, {} failed, {} total\n", succeeded, failed, attempted);
     os << std::format("wall time     : {:.3f} s\n", wall_seconds);
@@ -230,6 +272,8 @@ void Metrics::print(std::ostream& os) const {
                       requests, avg_latency_ms, net_util * 100.0);
     os << std::format("solver        : {} solves, avg {:.1f} ms, {} thread(s), utilisation {:.1f}%\n",
                       solves, avg_solve_ms, solve_threads, solver_util * 100.0);
+    os << std::format("hash rate     : ~{} per solver-second ({} hashes examined, approx = winning nonce)\n",
+                      humanRate(hashrate), hashes);
 
     // Rough verdict to help spot the bottleneck while sweeping --jobs / difficulty.
     os << "bottleneck    : ";

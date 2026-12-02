@@ -24,6 +24,7 @@
 #include <memory>
 #include <string>
 #include <functional>
+#include <cstdint>
 #include <iosfwd>
 
 #include <cpr/cpr.h>
@@ -50,6 +51,10 @@ public:
     // Sum of cpr's per-request wall-clock latency for this job's requests (seconds).
     double network_seconds = 0.0;
 
+    // Approximate number of hashes this job's solver examined (the winning nonce: exact for the
+    // single-threaded CPU search, a close proxy for the GPU grid-stride search). Set by solve().
+    uint64_t solve_hashes = 0;
+
     virtual ~Job() = default;
 
     // What does the job need next? Consulted after each handleResponse()/solve().
@@ -75,6 +80,7 @@ struct Options {
     unsigned concurrency = 64;    // max simultaneous network requests (MultiPerform group size)
     unsigned cpu_threads = 1;     // solver threads when gpu == false
     unsigned long window = 0;     // max jobs alive at once; 0 => auto
+    unsigned long max_pending_solves = 0; // cap on jobs awaiting/at solve (prefetch depth); 0 => unlimited
     bool gpu = false;             // use the GPU solver
     std::string label = "batch";  // used in per-failure log lines
     bool verbose = false;         // log each failure to stderr
@@ -95,6 +101,7 @@ struct Metrics {
     unsigned long solves = 0;           // total solve() calls
     double solve_seconds = 0.0;         // total solver busy time (summed across solver threads)
     unsigned solve_threads = 1;
+    unsigned long long hashes = 0;      // total hashes examined (sum of winning nonces, approx)
 
     void print(std::ostream& os) const;
 };

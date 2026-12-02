@@ -152,27 +152,27 @@ std::optional<struct mCaptchaResult> do_mCaptcha_gpu(std::u8string_view salt, st
     hasher.Write(reinterpret_cast<const unsigned char*>(&phrase_length), sizeof(uint64_t));
     hasher.Write(reinterpret_cast<const unsigned char*>(phrase.data()), 32);
 
-    uint8_t* d_remaining_seed_buf = nullptr;
-    if (bytes_in_last_chunk > 0) {
-        cudaMallocManaged(&d_remaining_seed_buf, sizeof(uint8_t) * bytes_in_last_chunk);
-        cudaMemcpy(d_remaining_seed_buf, &hasher.buf, bytes_in_last_chunk, cudaMemcpyDefault);
-    }
-    auto d_remaining_seed = cuda::std::span<const uint8_t>(d_remaining_seed_buf, bytes_in_last_chunk); 
+    // Device buffers allocated once and reused across solves (the GPU solver runs on a single
+    // thread). This removes the per-call cudaMallocManaged/cudaFree and managed-memory page
+    // migration that dominated low-difficulty solves. No state is carried between calls: the found
+    // flag is reset and the inputs are re-copied every call (guarded by test P2c). The remaining
+    // seed is always < 64 bytes (full 64-byte chunks are folded into the partial state on the CPU).
+    static uint8_t* d_remaining_seed_buf = [] { uint8_t* p = nullptr; cudaMalloc(&p, 64); return p; }();
+    static struct sha256state* d_partial_state = [] { struct sha256state* p = nullptr; cudaMalloc(&p, sizeof(struct sha256state)); return p; }();
+    static int* d_found_flag = [] { int* p = nullptr; cudaMalloc(&p, sizeof(int)); return p; }();
+    static struct mCaptchaResult* d_found_result = [] { struct mCaptchaResult* p = nullptr; cudaMalloc(&p, sizeof(struct mCaptchaResult)); return p; }();
 
-    struct sha256state* d_partial_state = nullptr;
-    cudaMallocManaged(&d_partial_state, sizeof(struct sha256state));
-    cudaMemcpy(d_partial_state, &hasher.s, sizeof(struct sha256state), cudaMemcpyDefault);
+    if (bytes_in_last_chunk > 0)
+        cudaMemcpy(d_remaining_seed_buf, &hasher.buf, bytes_in_last_chunk, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_partial_state, &hasher.s, sizeof(struct sha256state), cudaMemcpyHostToDevice);
+    cudaMemset(d_found_flag, 0, sizeof(int));
 
-    int* d_found_flag = nullptr;
-    cudaMallocManaged(&d_found_flag, sizeof(int));
-    *d_found_flag = 0;
+    auto d_remaining_seed = cuda::std::span<const uint8_t>(d_remaining_seed_buf, bytes_in_last_chunk);
 
-    struct mCaptchaResult* d_found_result = nullptr;
-    cudaMallocManaged(&d_found_result, sizeof(struct mCaptchaResult));
+    // Launch parameters depend only on the kernel, so compute them once.
+    static const std::pair<int, int> params = getBestBigKernelLaunchParams(k_work);
 
-    auto[gridSize, blockSize] = getBestBigKernelLaunchParams(k_work);
-
-    k_work<<<gridSize, blockSize>>>(
+    k_work<<<params.first, params.second>>>(
         d_remaining_seed,
         nonce_max,
         d_partial_state,
@@ -184,15 +184,14 @@ std::optional<struct mCaptchaResult> do_mCaptcha_gpu(std::u8string_view salt, st
 
     cudaDeviceSynchronize();
 
+    int found = 0;
+    cudaMemcpy(&found, d_found_flag, sizeof(int), cudaMemcpyDeviceToHost);
     std::optional<struct mCaptchaResult> result = std::nullopt;
-    if (*d_found_flag) {
-        result = *d_found_result;
+    if (found) {
+        struct mCaptchaResult r;
+        cudaMemcpy(&r, d_found_result, sizeof(struct mCaptchaResult), cudaMemcpyDeviceToHost);
+        result = r;
     }
-
-    cudaFree(d_remaining_seed_buf);
-    cudaFree(d_partial_state);
-    cudaFree(d_found_flag);
-    cudaFree(d_found_result);
 
     return result;
 }

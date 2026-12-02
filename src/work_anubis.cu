@@ -237,31 +237,25 @@ std::optional<AnubisResult> do_anubis_js_gpu(const std::span<uint8_t>& seed, uin
 
     CSHA256 hasher = CSHA256();
     hasher.Write(reinterpret_cast<const unsigned char*>(seed.data()), n_full_chunks * 64);
-    uint8_t* d_remaining_seed_buf = nullptr;
-    if (bytes_in_last_chunk > 0) {
-        cudaMallocManaged(&d_remaining_seed_buf, sizeof(uint8_t) * bytes_in_last_chunk);
-        cudaMemcpy(d_remaining_seed_buf, seed.data() + n_full_chunks * 64, bytes_in_last_chunk, cudaMemcpyDefault);
-    }
-    auto d_remaining_seed = cuda::std::span<const uint8_t>(d_remaining_seed_buf, bytes_in_last_chunk); 
-    
 
-    struct sha256state* d_partial_state = nullptr;
-    cudaMallocManaged(&d_partial_state, sizeof(struct sha256state));
-    cudaMemcpy(d_partial_state, &(hasher.s), sizeof(struct sha256state), cudaMemcpyDefault);
+    // Device buffers allocated once and reused across solves (single GPU solver thread); see the
+    // note in do_mCaptcha_gpu. No state carried between calls: flag reset and inputs re-copied.
+    static uint8_t* d_remaining_seed_buf = [] { uint8_t* p = nullptr; cudaMalloc(&p, 64); return p; }();
+    static struct sha256state* d_partial_state = [] { struct sha256state* p = nullptr; cudaMalloc(&p, sizeof(struct sha256state)); return p; }();
+    static int* d_found_flag = [] { int* p = nullptr; cudaMalloc(&p, sizeof(int)); return p; }();
+    static uint64_t* d_found_nonce = [] { uint64_t* p = nullptr; cudaMalloc(&p, sizeof(uint64_t)); return p; }();
+    static struct sha256state* d_found_hash = [] { struct sha256state* p = nullptr; cudaMalloc(&p, sizeof(struct sha256state)); return p; }();
 
-    int* d_found_flag = nullptr;
-    cudaMallocManaged(&d_found_flag, sizeof(int));
-    *d_found_flag = 0;
+    if (bytes_in_last_chunk > 0)
+        cudaMemcpy(d_remaining_seed_buf, seed.data() + n_full_chunks * 64, bytes_in_last_chunk, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_partial_state, &(hasher.s), sizeof(struct sha256state), cudaMemcpyHostToDevice);
+    cudaMemset(d_found_flag, 0, sizeof(int));
 
-    uint64_t* d_found_nonce = nullptr;
-    cudaMallocManaged(&d_found_nonce, sizeof(uint64_t));
+    auto d_remaining_seed = cuda::std::span<const uint8_t>(d_remaining_seed_buf, bytes_in_last_chunk);
 
-    struct sha256state* d_found_hash = nullptr;
-    cudaMallocManaged(&d_found_hash, sizeof(struct sha256state));
+    static const std::pair<int, int> params = getBestBigKernelLaunchParams(k_work_js);
 
-    auto[gridSize, blockSize] = getBestBigKernelLaunchParams(k_work_js);
-
-    k_work_js<<<gridSize, blockSize>>>(
+    k_work_js<<<params.first, params.second>>>(
         d_remaining_seed,
         nonce_max,
         d_partial_state,
@@ -274,16 +268,16 @@ std::optional<AnubisResult> do_anubis_js_gpu(const std::span<uint8_t>& seed, uin
 
     cudaDeviceSynchronize();
 
+    int found = 0;
+    cudaMemcpy(&found, d_found_flag, sizeof(int), cudaMemcpyDeviceToHost);
     std::optional<AnubisResult> result = std::nullopt;
-    if (*d_found_flag) {
-        result = AnubisResult{ *d_found_nonce, state_to_digest(*d_found_hash) };
+    if (found) {
+        uint64_t found_nonce = 0;
+        struct sha256state found_hash;
+        cudaMemcpy(&found_nonce, d_found_nonce, sizeof(uint64_t), cudaMemcpyDeviceToHost);
+        cudaMemcpy(&found_hash, d_found_hash, sizeof(struct sha256state), cudaMemcpyDeviceToHost);
+        result = AnubisResult{ found_nonce, state_to_digest(found_hash) };
     }
-
-    cudaFree(d_remaining_seed_buf);
-    cudaFree(d_partial_state);
-    cudaFree(d_found_flag);
-    cudaFree(d_found_nonce);
-    cudaFree(d_found_hash);
 
     return result;
 }
@@ -325,31 +319,25 @@ std::optional<AnubisResult> do_anubis_wasm_gpu(const std::span<uint8_t>& seed, u
 
     CSHA256 hasher = CSHA256();
     hasher.Write(reinterpret_cast<const unsigned char*>(seed.data()), n_full_chunks * 64);
-    uint8_t* d_remaining_seed_buf = nullptr;
-    if (bytes_in_last_chunk > 0) {
-        cudaMallocManaged(&d_remaining_seed_buf, sizeof(uint8_t) * bytes_in_last_chunk);
-        cudaMemcpy(d_remaining_seed_buf, seed.data() + n_full_chunks * 64, bytes_in_last_chunk, cudaMemcpyDefault);
-    }
-    auto d_remaining_seed = cuda::std::span<const uint8_t>(d_remaining_seed_buf, bytes_in_last_chunk); 
-    
 
-    struct sha256state* d_partial_state = nullptr;
-    cudaMallocManaged(&d_partial_state, sizeof(struct sha256state));
-    cudaMemcpy(d_partial_state, &hasher.s, sizeof(struct sha256state), cudaMemcpyDefault);
+    // Device buffers allocated once and reused across solves (single GPU solver thread); see the
+    // note in do_mCaptcha_gpu. No state carried between calls: flag reset and inputs re-copied.
+    static uint8_t* d_remaining_seed_buf = [] { uint8_t* p = nullptr; cudaMalloc(&p, 64); return p; }();
+    static struct sha256state* d_partial_state = [] { struct sha256state* p = nullptr; cudaMalloc(&p, sizeof(struct sha256state)); return p; }();
+    static int* d_found_flag = [] { int* p = nullptr; cudaMalloc(&p, sizeof(int)); return p; }();
+    static uint64_t* d_found_nonce = [] { uint64_t* p = nullptr; cudaMalloc(&p, sizeof(uint64_t)); return p; }();
+    static struct sha256state* d_found_hash = [] { struct sha256state* p = nullptr; cudaMalloc(&p, sizeof(struct sha256state)); return p; }();
 
-    int* d_found_flag = nullptr;
-    cudaMallocManaged(&d_found_flag, sizeof(int));
-    *d_found_flag = 0;
+    if (bytes_in_last_chunk > 0)
+        cudaMemcpy(d_remaining_seed_buf, seed.data() + n_full_chunks * 64, bytes_in_last_chunk, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_partial_state, &hasher.s, sizeof(struct sha256state), cudaMemcpyHostToDevice);
+    cudaMemset(d_found_flag, 0, sizeof(int));
 
-    uint64_t* d_found_nonce = nullptr;
-    cudaMallocManaged(&d_found_nonce, sizeof(uint64_t));
+    auto d_remaining_seed = cuda::std::span<const uint8_t>(d_remaining_seed_buf, bytes_in_last_chunk);
 
-    struct sha256state* d_found_hash = nullptr;
-    cudaMallocManaged(&d_found_hash, sizeof(struct sha256state));
+    static const std::pair<int, int> params = getBestBigKernelLaunchParams(k_work_wasm);
 
-    auto[gridSize, blockSize] = getBestBigKernelLaunchParams(k_work_wasm);
-
-    k_work_wasm<<<gridSize, blockSize>>>(
+    k_work_wasm<<<params.first, params.second>>>(
         d_remaining_seed,
         nonce_max,
         d_partial_state,
@@ -363,16 +351,16 @@ std::optional<AnubisResult> do_anubis_wasm_gpu(const std::span<uint8_t>& seed, u
 
     cudaDeviceSynchronize();
 
+    int found = 0;
+    cudaMemcpy(&found, d_found_flag, sizeof(int), cudaMemcpyDeviceToHost);
     std::optional<AnubisResult> result = std::nullopt;
-    if (*d_found_flag) {
-        result = AnubisResult{ *d_found_nonce, state_to_digest(*d_found_hash) };
+    if (found) {
+        uint64_t found_nonce = 0;
+        struct sha256state found_hash;
+        cudaMemcpy(&found_nonce, d_found_nonce, sizeof(uint64_t), cudaMemcpyDeviceToHost);
+        cudaMemcpy(&found_hash, d_found_hash, sizeof(struct sha256state), cudaMemcpyDeviceToHost);
+        result = AnubisResult{ found_nonce, state_to_digest(found_hash) };
     }
-
-    cudaFree(d_remaining_seed_buf);
-    cudaFree(d_partial_state);
-    cudaFree(d_found_flag);
-    cudaFree(d_found_nonce);
-    cudaFree(d_found_hash);
 
     return result;
 }

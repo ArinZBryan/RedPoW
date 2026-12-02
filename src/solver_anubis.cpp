@@ -494,6 +494,7 @@ namespace anubis
         if (!result.has_value())
             throw std::runtime_error("Unable to find a nonce that satisfies the difficulty requirements");
         solve_result = result.value();
+        solve_hashes = solve_result.nonce; // ~hashes examined (exact for CPU, proxy for GPU)
         step = 2;
     }
 

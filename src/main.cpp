@@ -39,6 +39,12 @@ void addCommonArguments(argparse::ArgumentParser& cmd) {
               "0 = auto.")
         .scan<'i', int>()
         .default_value(0);
+    cmd.add_argument("--max-pending")
+        .help("Back-pressure: cap on challenges prefetched ahead of the solver (0 = unlimited). "
+              "Server challenges expire, so when the solver is the bottleneck a small value (e.g. "
+              "2-4) stops prefetched challenges aging out; leave 0 when network-bound.")
+        .scan<'i', int>()
+        .default_value(0);
 }
 
 // Build engine options from the parsed subcommand.
@@ -63,6 +69,9 @@ batch::Options makeOptions(argparse::ArgumentParser& cmd, const std::string& lab
 
     int window = cmd.get<int>("--window");
     opts.window = window > 0 ? static_cast<unsigned long>(window) : 0;
+
+    int max_pending = cmd.get<int>("--max-pending");
+    opts.max_pending_solves = max_pending > 0 ? static_cast<unsigned long>(max_pending) : 0;
     return opts;
 }
 
