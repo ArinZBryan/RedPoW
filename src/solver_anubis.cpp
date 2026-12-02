@@ -7,6 +7,7 @@
 #include <cstring>
 #include <iostream>
 #include <optional>
+#include <memory>
 
 #include <curl/curl.h>
 
@@ -329,37 +330,29 @@ namespace anubis
     }
 
     AnubisSolver::AnubisSolver(std::string protected_url) : protected_url(std::move(protected_url)),
-                                                            session(),
                                                             parser(),
                                                             parsebuf()
     {
-        session.SetHeader(cpr::Header{
+        session = std::make_shared<cpr::Session>();
+        session->SetHeader(cpr::Header{
             {"User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36"},
             {"Accept", "text/html,*/*"},
             {"Accept-Encoding", "gzip"}});
         // Lets curl decode the gzip bodies the header above asks for (on every request, not just the first)
-        session.SetAcceptEncoding(cpr::AcceptEncoding{});
+        session->SetAcceptEncoding(cpr::AcceptEncoding{});
     }
 
-    cpr::Response AnubisSolver::get(const std::string &url)
+    // --- parsing / solve-input extraction (runs after the challenge GET completes) -------------
+    void AnubisSolver::ingestChallenge(cpr::Response &response)
     {
-        session.SetUrl(cpr::Url{url});
-        cpr::Response response = session.Get();
         if (response.error)
-            throw HTTPException(std::format("GET {} failed: {}", url, response.error.message));
-        return response;
-    }
-
-    cpr::Cookies AnubisSolver::accessProtectedResource(bool gpu)
-    {
-        cpr::Response response = get(protected_url);
+            throw HTTPException(std::format("GET {} failed: {}", protected_url, response.error.message));
         if (response.status_code >= 400)
             std::cerr << "Warning: challenge page returned HTTP " << response.status_code << std::endl;
         // The verification cookie set by this response now lives in the session's cookie jar
 
         auto htmldoc = HTMLDocument(response);
         // Anubis puts these <script type="application/json"> elements in <head>, so search the whole document.
-        // Check the element itself for null before touching ->first_child.
         auto scriptText = [&](const char *id) -> lxb_dom_node_t *
         {
             lxb_dom_node_t *el = htmldoc.getElementById(id, htmldoc.root());
@@ -375,15 +368,18 @@ namespace anubis
             throw ParseException("Anubis settings found but not in expected <script> element");
         }
 
-        // Owned strings: each parse reuses the parser's buffers
-        std::string prefix = getStringFromTextNode(prefix_text_node);
-        std::string public_url = getStringFromTextNode(public_url_text_node);
+        base_prefix = getStringFromTextNode(prefix_text_node);
+        public_url = getStringFromTextNode(public_url_text_node);
         parseChallengeSpecFromTextNode(blob_text_node);
 
         for (auto &extension : challenge_specification.challenge.extensions)
         {
             if (extension == "css-load")
             {
+                // Replaying the @import subresources only matters when imitating a browser; the
+                // batch engine skips them so handleResponse never blocks the network driver.
+                if (!replay_subresources)
+                    continue;
                 lxb_dom_collection_t *style_elems = htmldoc.getElementsByTag("style", htmldoc.head());
                 size_t count = lxb_dom_collection_length(style_elems);
                 std::vector<std::string> urls;
@@ -393,9 +389,11 @@ namespace anubis
                     urls.insert(urls.end(), found.begin(), found.end());
                 }
                 lxb_dom_collection_destroy(style_elems, true);
-                // The @import URL is relative to the page ("{basePrefix}/.within.website/...")
                 for (std::string &url : urls)
-                    (void)get(resolveURL(protected_url, url));
+                {
+                    session->SetUrl(cpr::Url{resolveURL(protected_url, url)});
+                    (void)session->Get();
+                }
             }
             else
             {
@@ -403,66 +401,122 @@ namespace anubis
             }
         }
 
-        std::string pass_url;
+        // Work out what to solve, so solve() is pure compute with no parsing.
         switch (challenge_specification.rules.algorithm)
         {
         case Algorithm::fast:
         case Algorithm::slow:
-        {
-            const auto t0 = std::chrono::high_resolution_clock::now();
-            auto seed_span = std::span<uint8_t>(reinterpret_cast<uint8_t *>(challenge_specification.challenge.randomData.data()), challenge_specification.challenge.randomData.size());
-            std::optional<AnubisResult> result;
-            if (gpu)
-            {
-                result = do_anubis_js_gpu(seed_span, UINT64_MAX, 4 * challenge_specification.rules.difficulty);
-            }
-            else
-            {
-                result = do_anubis_js_singlethreaded_cpu(seed_span, UINT64_MAX, 4 * challenge_specification.rules.difficulty);
-            }
-            const auto t1 = std::chrono::high_resolution_clock::now();
-            int64_t solveTime = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
-            if (!result.has_value())
-                throw std::runtime_error("Unable to find a nonce that satisfies the difficulty requirements");
-            std::string solveTimeString = std::to_string(solveTime);
-            std::string hashHexString = hashToHexString(result.value().hash);
-            std::string nonceDecString = std::to_string(result.value().nonce);
-            pass_url = makePassURL(prefix, challenge_specification.challenge.id, hashHexString, nonceDecString, chooseRedirect(protected_url, public_url), solveTimeString);
+            is_wasm = false;
+            seed_bytes.assign(challenge_specification.challenge.randomData.begin(),
+                              challenge_specification.challenge.randomData.end());
+            nonce_max = UINT64_MAX;
+            difficulty_bits = 4 * challenge_specification.rules.difficulty;
             break;
-        }
         case Algorithm::sha256:
-        {
-            const auto t0 = std::chrono::high_resolution_clock::now();
-            std::vector<uint8_t> seed_bytes = hexToBytes(challenge_specification.challenge.randomData);
-            auto seed_span = std::span<uint8_t>(seed_bytes);
-            std::optional<AnubisResult> result;
-            if (gpu)
-            {
-                result = do_anubis_wasm_gpu(seed_span, UINT32_MAX, challenge_specification.rules.difficulty);
-            }
-            else
-            {
-                result = do_anubis_wasm_singlethreaded_cpu(seed_span, UINT32_MAX, challenge_specification.rules.difficulty);
-            }
-            const auto t1 = std::chrono::high_resolution_clock::now();
-            int64_t solveTime = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
-            if (!result.has_value())
-                throw std::runtime_error("Unable to find a nonce that satisfies the difficulty requirements");
-            std::string solveTimeString = std::to_string(solveTime);
-            std::string hashHexString = hashToHexString(result.value().hash);
-            std::string nonceDecString = std::to_string(result.value().nonce);
-            pass_url = makePassURL(prefix, challenge_specification.challenge.id, hashHexString, nonceDecString, chooseRedirect(protected_url, public_url), solveTimeString);
+            is_wasm = true;
+            seed_bytes = hexToBytes(challenge_specification.challenge.randomData);
+            nonce_max = UINT32_MAX;
+            difficulty_bits = challenge_specification.rules.difficulty;
             break;
-        }
         default:
             throw std::runtime_error("Unsupported Algorithm");
         }
+    }
 
-        // Sent with the verification cookie from the session; on success Anubis replies 302 to redir
-        // and sets the pass cookie, and curl follows the redirect to the protected page
-        cpr::Response passResponse = get(pass_url);
-        if (passResponse.status_code >= 400)
-            throw HTTPException(std::format("pass-challenge rejected the solution (HTTP {})", passResponse.status_code));
-        return passResponse.cookies;
+    void AnubisSolver::ingestSubmit(cpr::Response &response)
+    {
+        if (response.error)
+            throw HTTPException(std::format("pass-challenge request failed: {}", response.error.message));
+        if (response.status_code >= 400)
+            throw HTTPException(std::format("pass-challenge rejected the solution (HTTP {})", response.status_code));
+        pass_cookies = response.cookies;
+        success = true;
+    }
+
+    // --- batch::Job interface ------------------------------------------------------------------
+    batch::Stage AnubisSolver::stage() const
+    {
+        if (step == 1)
+            return batch::Stage::Solve;
+        if (step >= 3)
+            return batch::Stage::Done;
+        return batch::Stage::Request;
+    }
+
+    cpr::MultiPerform::HttpMethod AnubisSolver::prepareRequest()
+    {
+        if (step == 0)
+        {
+            session->SetUrl(cpr::Url{protected_url});
+            return cpr::MultiPerform::HttpMethod::GET_REQUEST;
+        }
+        // step == 2: build the pass-challenge URL from the solved nonce
+        std::string hashHex = hashToHexString(solve_result.hash);
+        std::string nonceDec = std::to_string(solve_result.nonce);
+        std::string solveTimeStr = std::to_string(solve_ms);
+        std::string pass_url = makePassURL(base_prefix, challenge_specification.challenge.id,
+                                           hashHex, nonceDec, chooseRedirect(protected_url, public_url), solveTimeStr);
+        session->SetUrl(cpr::Url{pass_url});
+        return cpr::MultiPerform::HttpMethod::GET_REQUEST;
+    }
+
+    void AnubisSolver::handleResponse(cpr::Response &resp)
+    {
+        if (step == 0)
+        {
+            ingestChallenge(resp);
+            step = 1;
+        }
+        else // step == 2
+        {
+            ingestSubmit(resp);
+            step = 3;
+        }
+    }
+
+    void AnubisSolver::solve(bool gpu)
+    {
+        auto seed_span = std::span<uint8_t>(seed_bytes);
+        const auto t0 = std::chrono::high_resolution_clock::now();
+        std::optional<AnubisResult> result;
+        if (!is_wasm)
+        {
+            result = gpu ? do_anubis_js_gpu(seed_span, nonce_max, difficulty_bits)
+                         : do_anubis_js_singlethreaded_cpu(seed_span, nonce_max, difficulty_bits);
+        }
+        else
+        {
+            result = gpu ? do_anubis_wasm_gpu(seed_span, static_cast<uint32_t>(nonce_max), difficulty_bits)
+                         : do_anubis_wasm_singlethreaded_cpu(seed_span, static_cast<uint32_t>(nonce_max), difficulty_bits);
+        }
+        const auto t1 = std::chrono::high_resolution_clock::now();
+        solve_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
+        if (!result.has_value())
+            throw std::runtime_error("Unable to find a nonce that satisfies the difficulty requirements");
+        solve_result = result.value();
+        step = 2;
+    }
+
+    cpr::Cookies AnubisSolver::accessProtectedResource(bool gpu)
+    {
+        // Run the same phases synchronously, replaying subresources for browser fidelity.
+        replay_subresources = true;
+
+        (void)prepareRequest();
+        cpr::Response challenge = session->Get();
+        handleResponse(challenge);
+
+        solve(gpu);
+
+        (void)prepareRequest();
+        cpr::Response pass = session->Get();
+        handleResponse(pass);
+
+        return pass_cookies;
+    }
+
+    std::unique_ptr<batch::Job> makeJob(const std::string &protected_url)
+    {
+        return std::make_unique<AnubisSolver>(protected_url);
     }
 }

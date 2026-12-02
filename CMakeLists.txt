@@ -24,6 +24,7 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 
 find_package(CUDAToolkit REQUIRED)
+find_package(Threads REQUIRED)
 
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/Dependencies.cmake)
 
@@ -53,7 +54,7 @@ target_link_libraries(RedPoWCore PUBLIC CUDA::cudart cpr::cpr lexbor::lexbor_sta
 
 
 add_executable(RedPoW ${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp)
-target_link_libraries(RedPoW PRIVATE RedPoWCore)
+target_link_libraries(RedPoW PRIVATE RedPoWCore Threads::Threads)
 
 foreach(tgt RedPoWCore RedPoW)
     set_target_properties(${tgt} PROPERTIES

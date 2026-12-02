@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <optional>
 #include <cctype>
+#include <memory>
 
 #include <cpr/cpr.h>
 #include <curl/curl.h>
@@ -56,34 +57,12 @@ namespace mcaptcha
                                                             browser_header{
                                                                 {"User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36"},
                                                                 {"Accept", "text/html,*/*"},
-                                                                {"Accept-Encoding", "gzip"}},
-                                                            session()
+                                                                {"Accept-Encoding", "gzip"}}
     {
-        session.SetHeader(browser_header);
+        session = std::make_shared<cpr::Session>();
+        session->SetHeader(browser_header);
         // Lets curl decode the gzip bodies the header above asks for (on every request, not just the first)
-        session.SetAcceptEncoding(cpr::AcceptEncoding{});
-    }
-
-    cpr::Response mCaptchaSolver::get(const std::string &url)
-    {
-        session.SetUrl(cpr::Url{url});
-        session.SetHeader(browser_header); // drop any Content-Type left over from a previous post()
-        cpr::Response response = session.Get();
-        if (response.error)
-            throw HTTPException(std::format("GET {} failed: {}", url, response.error.message));
-        return response;
-    }
-
-    cpr::Response mCaptchaSolver::post(const std::string_view &url, const std::string_view &body, const std::string &content_type)
-    {
-        session.SetUrl(cpr::Url{url});
-        session.SetBody(body);
-        session.SetHeader(browser_header);
-        session.UpdateHeader(cpr::Header{{"Content-Type", content_type}});
-        cpr::Response response = session.Post();
-        if (response.error)
-            throw HTTPException(std::format("POST {} failed: {}", url, response.error.message));
-        return response;
+        session->SetAcceptEncoding(cpr::AcceptEncoding{});
     }
 
     std::string mCaptchaSolver::uint128_to_string(__uint128_t n)
@@ -222,68 +201,11 @@ namespace mcaptcha
         return info;
     }
 
-    std::string mCaptchaSolver::passmCaptcha(bool gpu, const WidgetInfo &widget)
+    // --- phase: parse the form page, locate the widget, collect the other form fields ----------
+    void mCaptchaSolver::ingestPage(cpr::Response &formPage)
     {
-        const std::string config_url = widget.instance_url + "/api/v1/pow/config";
-        cpr::Response challengeResponse = post(config_url, std::format(R"({{"key":"{}"}})", widget.sitekey), "application/json");
-        if (challengeResponse.status_code != 200)
-            throw HTTPException(std::format("{} returned HTTP {}: {}", config_url, challengeResponse.status_code, challengeResponse.text));
-        parsebuf.resize(challengeResponse.text.size() + simdjson::SIMDJSON_PADDING);
-        std::memcpy(parsebuf.data(), challengeResponse.text.data(), challengeResponse.text.size());
-        simdjson::ondemand::document challenge_spec_json_doc = parser.iterate(parsebuf.data(), challengeResponse.text.size(), parsebuf.size());
-        if (auto err = challenge_spec_json_doc.get(cs))
-        {
-            throw JSONException(std::format("JSON parsing error: {}", simdjson::error_message(err)));
-        }
-        // The work functions hard-code bincode's 32-byte length prefix (and only assert() it)
-        if (cs.string.size() != 32)
-            throw ParseException(std::format("Unexpected challenge string length {} (expected 32)", cs.string.size()));
-
-        std::string salt_string(cs.salt.begin(), cs.salt.end());
-        std::string challenge_string(cs.string.begin(), cs.string.end());
-        std::cout << std::format("Settings: salt={} string={} difficulty_factor={}", salt_string, challenge_string, cs.difficulty_factor) << std::endl;
-
-        const auto t0 = std::chrono::high_resolution_clock::now();
-        std::optional<mCaptchaResult> result;
-        if (gpu)
-        {
-            result = do_mCaptcha_gpu(cs.salt, cs.string, cs.difficulty_factor, UINT64_MAX);
-        }
-        else
-        {
-            result = do_mCaptcha_singlethreaded_cpu(cs.salt, cs.string, cs.difficulty_factor, UINT64_MAX);
-        }
-        const auto t1 = std::chrono::high_resolution_clock::now();
-        int64_t solveTime = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
-        if (!result.has_value())
-            throw std::runtime_error("Unable to find a nonce that satisfies the difficulty requirements");
-        std::string result_string = uint128_to_string(result.value().score);
-        std::cout << std::format("Solved: nonce={} result={} in {} ms", result.value().nonce, result_string, solveTime) << std::endl;
-
-        const std::string verify_url = widget.instance_url + "/api/v1/pow/verify";
-        cpr::Response verifyResponse = post(
-            verify_url,
-            std::format(R"({{"key":"{}","string":"{}","nonce":{},"result":"{}","time":{},"worker_type":"wasm"}})",
-                        widget.sitekey, challenge_string, result.value().nonce, result_string, solveTime),
-            "application/json");
-        // On failure the body is {"error": "..."}; surface it instead of a "no such field" JSON error.
-        // Note the challenge string is now spent either way.
-        if (verifyResponse.status_code != 200)
-            throw HTTPException(std::format("{} returned HTTP {}: {}", verify_url, verifyResponse.status_code, verifyResponse.text));
-        struct PassResult pr;
-        parsebuf.resize(verifyResponse.text.size() + simdjson::SIMDJSON_PADDING);
-        std::memcpy(parsebuf.data(), verifyResponse.text.data(), verifyResponse.text.size());
-        simdjson::ondemand::document result_resp_doc = parser.iterate(parsebuf.data(), verifyResponse.text.size(), parsebuf.size());
-        if (auto err = result_resp_doc.get(pr))
-        {
-            throw JSONException(std::format("JSON parsing error: {}", simdjson::error_message(err)));
-        }
-        return pr.token;
-    }
-
-    cpr::Response mCaptchaSolver::submitProtectedForm(bool gpu)
-    {
-        cpr::Response formPage = get(page_url);
+        if (formPage.error)
+            throw HTTPException(std::format("GET {} failed: {}", page_url, formPage.error.message));
         if (formPage.status_code >= 400)
             throw HTTPException(std::format("GET {} returned HTTP {}", page_url, formPage.status_code));
         HTMLDocument doc(formPage);
@@ -311,10 +233,12 @@ namespace mcaptcha
             throw ParseException("Site does not contain mCaptcha form");
 
         // The instance can be on a different host (and scheme/port) from the page with the form
-        WidgetInfo widget = parseWidgetURL(resolveURL(page_url, *widget_url));
+        widget = parseWidgetURL(resolveURL(page_url, *widget_url));
+        config_url = widget.instance_url + "/api/v1/pow/config";
+        verify_url = widget.instance_url + "/api/v1/pow/verify";
 
-        // Collect the form's other fields the way a browser would, so the host backend gets a complete submission
-        std::vector<std::pair<std::string, std::string>> fields;
+        // Collect the form's other fields the way a browser would
+        fields.clear();
         lxb_dom_node_t *form_node = lxb_dom_interface_node(form_element);
         lxb_dom_collection_t *inputs = doc.getElementsByTag("input", form_node);
         for (size_t i = 0; i < lxb_dom_collection_length(inputs); i++)
@@ -352,35 +276,179 @@ namespace mcaptcha
         lxb_dom_collection_destroy(textareas, true);
 
         // A missing action means "this page"; a missing method means GET
-        std::string action = resolveURL(page_url, attribute(form_element, "action").value_or(""));
-        std::string method = lowercase(attribute(form_element, "method").value_or("get"));
+        action = resolveURL(page_url, attribute(form_element, "action").value_or(""));
+        form_method = lowercase(attribute(form_element, "method").value_or("get"));
+    }
 
-        std::string token = passmCaptcha(gpu, widget);
-        fields.emplace_back("mcaptcha__token", token);
+    // --- phase: parse the PoW config response into solve inputs --------------------------------
+    void mCaptchaSolver::ingestConfig(cpr::Response &challengeResponse)
+    {
+        if (challengeResponse.error)
+            throw HTTPException(std::format("POST {} failed: {}", config_url, challengeResponse.error.message));
+        if (challengeResponse.status_code != 200)
+            throw HTTPException(std::format("{} returned HTTP {}: {}", config_url, challengeResponse.status_code, challengeResponse.text));
+        parsebuf.resize(challengeResponse.text.size() + simdjson::SIMDJSON_PADDING);
+        std::memcpy(parsebuf.data(), challengeResponse.text.data(), challengeResponse.text.size());
+        simdjson::ondemand::document challenge_spec_json_doc = parser.iterate(parsebuf.data(), challengeResponse.text.size(), parsebuf.size());
+        if (auto err = challenge_spec_json_doc.get(cs))
+        {
+            throw JSONException(std::format("JSON parsing error: {}", simdjson::error_message(err)));
+        }
+        // The work functions hard-code bincode's 32-byte length prefix (and only assert() it)
+        if (cs.string.size() != 32)
+            throw ParseException(std::format("Unexpected challenge string length {} (expected 32)", cs.string.size()));
+        challenge_string.assign(cs.string.begin(), cs.string.end());
+    }
 
-        std::string form_body;
+    // --- phase: parse the verify response into the pass token ----------------------------------
+    void mCaptchaSolver::ingestVerify(cpr::Response &verifyResponse)
+    {
+        if (verifyResponse.error)
+            throw HTTPException(std::format("POST {} failed: {}", verify_url, verifyResponse.error.message));
+        // On failure the body is {"error": "..."}; surface it instead of a "no such field" JSON error.
+        // Note the challenge string is now spent either way.
+        if (verifyResponse.status_code != 200)
+            throw HTTPException(std::format("{} returned HTTP {}: {}", verify_url, verifyResponse.status_code, verifyResponse.text));
+        struct PassResult pr;
+        parsebuf.resize(verifyResponse.text.size() + simdjson::SIMDJSON_PADDING);
+        std::memcpy(parsebuf.data(), verifyResponse.text.data(), verifyResponse.text.size());
+        simdjson::ondemand::document result_resp_doc = parser.iterate(parsebuf.data(), verifyResponse.text.size(), parsebuf.size());
+        if (auto err = result_resp_doc.get(pr))
+        {
+            throw JSONException(std::format("JSON parsing error: {}", simdjson::error_message(err)));
+        }
+
+        // Token obtained: complete the form submission body
+        fields.emplace_back("mcaptcha__token", pr.token);
+        form_body.clear();
         for (const auto &[name, value] : fields)
         {
             if (!form_body.empty())
                 form_body += '&';
             form_body += form_urlencode(name) + "=" + form_urlencode(value);
         }
+    }
 
-        cpr::Response submitResponse;
-        if (method == "post")
-        {
-            submitResponse = post(action, form_body, "application/x-www-form-urlencoded");
-        }
-        else
-        {
-            // GET replaces the action's query string with the form data
-            CurlUrl u;
-            u.set(CURLUPART_URL, action.c_str());
-            u.set(CURLUPART_QUERY, form_body.c_str());
-            submitResponse = get(u.get(CURLUPART_URL).value_or(action));
-        }
+    void mCaptchaSolver::ingestSubmit(cpr::Response &submitResponse)
+    {
+        if (submitResponse.error)
+            throw HTTPException(std::format("Form submission failed: {}", submitResponse.error.message));
         if (submitResponse.status_code >= 400)
             throw HTTPException(std::format("Form submission to {} returned HTTP {}: {}", submitResponse.url.str(), submitResponse.status_code, submitResponse.text.substr(0, 500)));
-        return submitResponse;
+        final_response = submitResponse;
+        success = true;
+    }
+
+    // --- batch::Job interface ------------------------------------------------------------------
+    batch::Stage mCaptchaSolver::stage() const
+    {
+        if (step == 2)
+            return batch::Stage::Solve;
+        if (step >= 5)
+            return batch::Stage::Done;
+        return batch::Stage::Request;
+    }
+
+    cpr::MultiPerform::HttpMethod mCaptchaSolver::prepareRequest()
+    {
+        using HttpMethod = cpr::MultiPerform::HttpMethod;
+        switch (step)
+        {
+        case 0: // GET the form page
+            session->SetUrl(cpr::Url{page_url});
+            session->SetHeader(browser_header); // drop any Content-Type from a previous request
+            return HttpMethod::GET_REQUEST;
+        case 1: // POST the PoW config request
+            session->SetUrl(cpr::Url{config_url});
+            session->SetBody(cpr::Body{std::format(R"({{"key":"{}"}})", widget.sitekey)});
+            session->SetHeader(browser_header);
+            session->UpdateHeader(cpr::Header{{"Content-Type", "application/json"}});
+            return HttpMethod::POST_REQUEST;
+        case 3: // POST the solved PoW to verify
+        {
+            result_string = uint128_to_string(solve_result.score);
+            session->SetUrl(cpr::Url{verify_url});
+            session->SetBody(cpr::Body{std::format(
+                R"({{"key":"{}","string":"{}","nonce":{},"result":"{}","time":{},"worker_type":"wasm"}})",
+                widget.sitekey, challenge_string, solve_result.nonce, result_string, solve_ms)});
+            session->SetHeader(browser_header);
+            session->UpdateHeader(cpr::Header{{"Content-Type", "application/json"}});
+            return HttpMethod::POST_REQUEST;
+        }
+        default: // case 4: submit the form itself
+            if (form_method == "post")
+            {
+                session->SetUrl(cpr::Url{action});
+                session->SetBody(cpr::Body{form_body});
+                session->SetHeader(browser_header);
+                session->UpdateHeader(cpr::Header{{"Content-Type", "application/x-www-form-urlencoded"}});
+                return HttpMethod::POST_REQUEST;
+            }
+            else
+            {
+                // GET replaces the action's query string with the form data
+                CurlUrl u;
+                u.set(CURLUPART_URL, action.c_str());
+                u.set(CURLUPART_QUERY, form_body.c_str());
+                session->SetUrl(cpr::Url{u.get(CURLUPART_URL).value_or(action)});
+                session->SetHeader(browser_header);
+                return HttpMethod::GET_REQUEST;
+            }
+        }
+    }
+
+    void mCaptchaSolver::handleResponse(cpr::Response &resp)
+    {
+        switch (step)
+        {
+        case 0: ingestPage(resp);   step = 1; break;
+        case 1: ingestConfig(resp); step = 2; break;
+        case 3: ingestVerify(resp); step = 4; break;
+        default: ingestSubmit(resp); step = 5; break; // case 4
+        }
+    }
+
+    void mCaptchaSolver::solve(bool gpu)
+    {
+        const auto t0 = std::chrono::high_resolution_clock::now();
+        std::optional<mCaptchaResult> result;
+        if (gpu)
+            result = do_mCaptcha_gpu(cs.salt, cs.string, cs.difficulty_factor, UINT64_MAX);
+        else
+            result = do_mCaptcha_singlethreaded_cpu(cs.salt, cs.string, cs.difficulty_factor, UINT64_MAX);
+        const auto t1 = std::chrono::high_resolution_clock::now();
+        solve_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
+        if (!result.has_value())
+            throw std::runtime_error("Unable to find a nonce that satisfies the difficulty requirements");
+        solve_result = result.value();
+        step = 3;
+    }
+
+    cpr::Response mCaptchaSolver::submitProtectedForm(bool gpu)
+    {
+        // Run the same phases synchronously.
+        auto perform = [&](cpr::MultiPerform::HttpMethod method) {
+            return method == cpr::MultiPerform::HttpMethod::POST_REQUEST ? session->Post() : session->Get();
+        };
+
+        cpr::Response r = perform(prepareRequest()); // GET page
+        handleResponse(r);
+        r = perform(prepareRequest());               // POST config
+        handleResponse(r);
+
+        solve(gpu);
+        std::cout << std::format("Solved: nonce={} result={} in {} ms", solve_result.nonce, uint128_to_string(solve_result.score), solve_ms) << std::endl;
+
+        r = perform(prepareRequest());               // POST verify
+        handleResponse(r);
+        r = perform(prepareRequest());               // submit form
+        handleResponse(r);
+
+        return final_response;
+    }
+
+    std::unique_ptr<batch::Job> makeJob(const std::string &page_url)
+    {
+        return std::make_unique<mCaptchaSolver>(page_url);
     }
 }
