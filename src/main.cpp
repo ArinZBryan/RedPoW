@@ -3,6 +3,7 @@
 #include <iostream>
 #include <string>
 #include <format>
+#include <solver_mcaptcha.h>
 #include <solver_anubis.h>
 
 int main(int argc, char** argv){
@@ -35,12 +36,29 @@ int main(int argc, char** argv){
         return 1;
     }
 
-    std::string url =  program.get<std::string>("url");
     if (program.is_subcommand_used("anubis")) { 
-        anubis::AnubisSolver anubisSolver(url);
-        (void)anubisSolver.accessProtectedResource(program.get<bool>("--accelerated"));
+        std::string url =  anubis_command.get<std::string>("url");
+        try {
+            anubis::AnubisSolver anubisSolver(url);
+            cpr::Cookies cookies = anubisSolver.accessProtectedResource(anubis_command.get<bool>("--accelerated"));
+            std::cout << "Challenge passed. Cookies:" << std::endl;
+            for (const auto& c : cookies) {
+                std::cout << "  " << c.GetName() << "=" << c.GetValue() << std::endl;
+            }
+        } catch (const std::exception& err) {
+            std::cerr << "Error: " << err.what() << std::endl;
+            return 1;
+        }
     } else if (program.is_subcommand_used("mcaptcha")) {
-
+        std::string url = mCaptcha_command.get<std::string>("url");
+        try {
+            mcaptcha::mCaptchaSolver mcaptchaSolver(url);
+            cpr::Response res = mcaptchaSolver.submitProtectedForm(mCaptcha_command.get<bool>("--accelerated"));
+            std::cout << "Form submitted to " << res.url.str() << " (HTTP " << res.status_code << ")" << std::endl;
+        } catch (const std::exception& err) {
+            std::cerr << "Error: " << err.what() << std::endl;
+            return 1;
+        }
     } else {
         std::cerr << "You must specify the type of service to attack" << std::endl;
     }

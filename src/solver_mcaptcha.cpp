@@ -1,0 +1,386 @@
+#include <string>
+#include <vector>
+#include <format>
+#include <string_view>
+#include <chrono>
+#include <span>
+#include <cstdint>
+#include <cstring>
+#include <iostream>
+#include <algorithm>
+#include <optional>
+#include <cctype>
+
+#include <cpr/cpr.h>
+#include <curl/curl.h>
+#include <lexbor/html/html.h>
+#include <lexbor/dom/dom.h>
+#include <vendor/simdjson/simdjson.h>
+
+#include <htmldocument.h>
+#include <work_mcaptcha.h>
+#include <solver_mcaptcha.h>
+
+#ifndef THROW_JSON_PARSE_ERR
+#define THROW_JSON_PARSE_ERR(result)                                     \
+    if (!(result).has_value())                                           \
+    {                                                                    \
+        std::string msg(simdjson::error_message((result).error()));      \
+        throw JSONException(std::format("Json Parsing Error: {}", msg)); \
+    }
+#endif
+
+namespace mcaptcha
+{
+
+    simdjson::error_code tag_invoke(simdjson::deserialize_tag, auto &val, ChallengeSpecification &out) noexcept
+    {
+        simdjson::ondemand::object o;
+        SIMDJSON_TRY(val.get_object().get(o));
+        SIMDJSON_TRY(o["string"].get(out.string));
+        SIMDJSON_TRY(o["salt"].get(out.salt));
+        SIMDJSON_TRY(o["difficulty_factor"].get(out.difficulty_factor));
+        SIMDJSON_TRY(o["max_recorded_nonce"].get(out.max_recorded_nonce));
+        return simdjson::SUCCESS;
+    }
+
+    simdjson::error_code tag_invoke(simdjson::deserialize_tag, auto &val, PassResult &out) noexcept
+    {
+        simdjson::ondemand::object o;
+        SIMDJSON_TRY(val.get_object().get(o));
+        SIMDJSON_TRY(o["token"].get(out.token));
+        return simdjson::SUCCESS;
+    }
+
+    mCaptchaSolver::mCaptchaSolver(std::string page_url) : page_url(std::move(page_url)),
+                                                            browser_header{
+                                                                {"User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36"},
+                                                                {"Accept", "text/html,*/*"},
+                                                                {"Accept-Encoding", "gzip"}},
+                                                            session()
+    {
+        session.SetHeader(browser_header);
+        // Lets curl decode the gzip bodies the header above asks for (on every request, not just the first)
+        session.SetAcceptEncoding(cpr::AcceptEncoding{});
+    }
+
+    cpr::Response mCaptchaSolver::get(const std::string &url)
+    {
+        session.SetUrl(cpr::Url{url});
+        session.SetHeader(browser_header); // drop any Content-Type left over from a previous post()
+        cpr::Response response = session.Get();
+        if (response.error)
+            throw HTTPException(std::format("GET {} failed: {}", url, response.error.message));
+        return response;
+    }
+
+    cpr::Response mCaptchaSolver::post(const std::string_view &url, const std::string_view &body, const std::string &content_type)
+    {
+        session.SetUrl(cpr::Url{url});
+        session.SetBody(body);
+        session.SetHeader(browser_header);
+        session.UpdateHeader(cpr::Header{{"Content-Type", content_type}});
+        cpr::Response response = session.Post();
+        if (response.error)
+            throw HTTPException(std::format("POST {} failed: {}", url, response.error.message));
+        return response;
+    }
+
+    std::string mCaptchaSolver::uint128_to_string(__uint128_t n)
+    {
+        // The server compares `result` with score.to_string() exactly, so the digits must be in the right order
+        if (n == 0) { return "0"; }
+        std::string res;
+        res.reserve(40);
+        while (n > 0)
+        {
+            res.push_back(static_cast<char>('0' + static_cast<int>(n % 10)));
+            n /= 10;
+        }
+        std::reverse(res.begin(), res.end());
+        return res;
+    }
+
+    std::string mCaptchaSolver::form_urlencode(const std::string &str)
+    {
+        std::string encoded;
+        encoded.reserve(str.size() * 3); // Worst-case allocation
+
+        for (unsigned char c : str)
+        {
+            if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '*')
+            {
+                encoded.push_back(static_cast<char>(c));
+            }
+            else if (c == ' ')
+            {
+                encoded.push_back('+');
+            }
+            else
+            {
+                char buf[4];
+                std::snprintf(buf, sizeof(buf), "%%%02X", c);
+                encoded.append(buf, 3);
+            }
+        }
+        return encoded;
+    }
+
+    namespace
+    {
+        // RAII wrapper for libcurl's URL API (RFC 3986 parsing and relative resolution)
+        struct CurlUrl
+        {
+            CURLU *h = curl_url();
+            CurlUrl() = default;
+            ~CurlUrl() { curl_url_cleanup(h); }
+            CurlUrl(const CurlUrl &) = delete;
+            CurlUrl &operator=(const CurlUrl &) = delete;
+
+            bool set(CURLUPart part, const char *value, unsigned int flags = 0)
+            {
+                return curl_url_set(h, part, value, flags) == CURLUE_OK;
+            }
+            std::optional<std::string> get(CURLUPart part, unsigned int flags = 0) const
+            {
+                char *out = nullptr;
+                if (curl_url_get(h, part, &out, flags) != CURLUE_OK || out == nullptr)
+                    return std::nullopt;
+                std::string s(out);
+                curl_free(out);
+                return s;
+            }
+        };
+
+        std::optional<std::string> attribute(lxb_dom_element_t *el, std::string_view name)
+        {
+            size_t len = 0;
+            const lxb_char_t *v = lxb_dom_element_get_attribute(el, reinterpret_cast<const lxb_char_t *>(name.data()), name.size(), &len);
+            if (v == nullptr)
+                return std::nullopt;
+            return std::string(reinterpret_cast<const char *>(v), len);
+        }
+
+        std::string lowercase(std::string s)
+        {
+            for (char &c : s)
+                c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            return s;
+        }
+    }
+
+    // Resolve `ref` against `base` like a browser would ("" means the base itself)
+    std::string mCaptchaSolver::resolveURL(const std::string &base, const std::string &ref)
+    {
+        CurlUrl u;
+        if (!u.set(CURLUPART_URL, base.c_str()) || (!ref.empty() && !u.set(CURLUPART_URL, ref.c_str())))
+            throw ParseException(std::format("Cannot resolve URL '{}' against '{}'", ref, base));
+        u.set(CURLUPART_FRAGMENT, nullptr);
+        return u.get(CURLUPART_URL).value_or(base);
+    }
+
+    WidgetInfo mCaptchaSolver::parseWidgetURL(const std::string &widget_url)
+    {
+        CurlUrl u;
+        if (!u.set(CURLUPART_URL, widget_url.c_str()))
+            throw ParseException(std::format("Malformed mCaptcha widget URL: {}", widget_url));
+
+        // The widget calls the API relative to its own origin, so that origin is the instance
+        WidgetInfo info;
+        std::optional<std::string> query = u.get(CURLUPART_QUERY);
+        if (query)
+        {
+            std::string_view rest = *query;
+            while (!rest.empty())
+            {
+                size_t amp = rest.find('&');
+                std::string_view pair = rest.substr(0, amp);
+                rest = amp == std::string_view::npos ? std::string_view{} : rest.substr(amp + 1);
+                if (pair.starts_with("sitekey="))
+                {
+                    std::string raw(pair.substr(8));
+                    int out_len = 0;
+                    char *decoded = curl_easy_unescape(nullptr, raw.c_str(), static_cast<int>(raw.size()), &out_len);
+                    if (decoded != nullptr)
+                    {
+                        info.sitekey.assign(decoded, out_len);
+                        curl_free(decoded);
+                    }
+                    break;
+                }
+            }
+        }
+        if (info.sitekey.empty())
+            throw ParseException(std::format("mCaptcha widget URL has no sitekey: {}", widget_url));
+
+        u.set(CURLUPART_PATH, "/");
+        u.set(CURLUPART_QUERY, nullptr);
+        u.set(CURLUPART_FRAGMENT, nullptr);
+        info.instance_url = u.get(CURLUPART_URL).value_or("");
+        while (info.instance_url.ends_with('/'))
+            info.instance_url.pop_back();
+        return info;
+    }
+
+    std::string mCaptchaSolver::passmCaptcha(bool gpu, const WidgetInfo &widget)
+    {
+        const std::string config_url = widget.instance_url + "/api/v1/pow/config";
+        cpr::Response challengeResponse = post(config_url, std::format(R"({{"key":"{}"}})", widget.sitekey), "application/json");
+        if (challengeResponse.status_code != 200)
+            throw HTTPException(std::format("{} returned HTTP {}: {}", config_url, challengeResponse.status_code, challengeResponse.text));
+        parsebuf.resize(challengeResponse.text.size() + simdjson::SIMDJSON_PADDING);
+        std::memcpy(parsebuf.data(), challengeResponse.text.data(), challengeResponse.text.size());
+        simdjson::ondemand::document challenge_spec_json_doc = parser.iterate(parsebuf.data(), challengeResponse.text.size(), parsebuf.size());
+        if (auto err = challenge_spec_json_doc.get(cs))
+        {
+            throw JSONException(std::format("JSON parsing error: {}", simdjson::error_message(err)));
+        }
+        // The work functions hard-code bincode's 32-byte length prefix (and only assert() it)
+        if (cs.string.size() != 32)
+            throw ParseException(std::format("Unexpected challenge string length {} (expected 32)", cs.string.size()));
+
+        std::string salt_string(cs.salt.begin(), cs.salt.end());
+        std::string challenge_string(cs.string.begin(), cs.string.end());
+        std::cout << std::format("Settings: salt={} string={} difficulty_factor={}", salt_string, challenge_string, cs.difficulty_factor) << std::endl;
+
+        const auto t0 = std::chrono::high_resolution_clock::now();
+        std::optional<mCaptchaResult> result;
+        if (gpu)
+        {
+            result = do_mCaptcha_gpu(cs.salt, cs.string, cs.difficulty_factor, UINT64_MAX);
+        }
+        else
+        {
+            result = do_mCaptcha_singlethreaded_cpu(cs.salt, cs.string, cs.difficulty_factor, UINT64_MAX);
+        }
+        const auto t1 = std::chrono::high_resolution_clock::now();
+        int64_t solveTime = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
+        if (!result.has_value())
+            throw std::runtime_error("Unable to find a nonce that satisfies the difficulty requirements");
+        std::string result_string = uint128_to_string(result.value().score);
+        std::cout << std::format("Solved: nonce={} result={} in {} ms", result.value().nonce, result_string, solveTime) << std::endl;
+
+        const std::string verify_url = widget.instance_url + "/api/v1/pow/verify";
+        cpr::Response verifyResponse = post(
+            verify_url,
+            std::format(R"({{"key":"{}","string":"{}","nonce":{},"result":"{}","time":{},"worker_type":"wasm"}})",
+                        widget.sitekey, challenge_string, result.value().nonce, result_string, solveTime),
+            "application/json");
+        // On failure the body is {"error": "..."}; surface it instead of a "no such field" JSON error.
+        // Note the challenge string is now spent either way.
+        if (verifyResponse.status_code != 200)
+            throw HTTPException(std::format("{} returned HTTP {}: {}", verify_url, verifyResponse.status_code, verifyResponse.text));
+        struct PassResult pr;
+        parsebuf.resize(verifyResponse.text.size() + simdjson::SIMDJSON_PADDING);
+        std::memcpy(parsebuf.data(), verifyResponse.text.data(), verifyResponse.text.size());
+        simdjson::ondemand::document result_resp_doc = parser.iterate(parsebuf.data(), verifyResponse.text.size(), parsebuf.size());
+        if (auto err = result_resp_doc.get(pr))
+        {
+            throw JSONException(std::format("JSON parsing error: {}", simdjson::error_message(err)));
+        }
+        return pr.token;
+    }
+
+    cpr::Response mCaptchaSolver::submitProtectedForm(bool gpu)
+    {
+        cpr::Response formPage = get(page_url);
+        if (formPage.status_code >= 400)
+            throw HTTPException(std::format("GET {} returned HTTP {}", page_url, formPage.status_code));
+        HTMLDocument doc(formPage);
+
+        lxb_dom_collection_t *form_elements = doc.getElementsByTag("form", doc.body());
+        lxb_dom_element_t *form_element = nullptr;
+        std::optional<std::string> widget_url;
+        for (size_t i = 0; i < lxb_dom_collection_length(form_elements); i++)
+        {
+            lxb_dom_element_t *candidate = lxb_dom_collection_element(form_elements, i);
+            lxb_dom_node_t *label_node = doc.getElementById("mcaptcha__token-label", lxb_dom_interface_node(candidate));
+            if (label_node == nullptr)
+                continue;
+            widget_url = attribute(lxb_dom_interface_element(label_node), "data-mcaptcha_url");
+            if (!widget_url)
+            {
+                lxb_dom_collection_destroy(form_elements, true);
+                throw ParseException("Malformed mCaptcha form: label has no data-mcaptcha_url");
+            }
+            form_element = candidate;
+            break;
+        }
+        lxb_dom_collection_destroy(form_elements, true); // frees the list only; the elements belong to doc
+        if (form_element == nullptr)
+            throw ParseException("Site does not contain mCaptcha form");
+
+        // The instance can be on a different host (and scheme/port) from the page with the form
+        WidgetInfo widget = parseWidgetURL(resolveURL(page_url, *widget_url));
+
+        // Collect the form's other fields the way a browser would, so the host backend gets a complete submission
+        std::vector<std::pair<std::string, std::string>> fields;
+        lxb_dom_node_t *form_node = lxb_dom_interface_node(form_element);
+        lxb_dom_collection_t *inputs = doc.getElementsByTag("input", form_node);
+        for (size_t i = 0; i < lxb_dom_collection_length(inputs); i++)
+        {
+            lxb_dom_element_t *in = lxb_dom_collection_element(inputs, i);
+            std::string name = attribute(in, "name").value_or("");
+            if (name.empty() || name == "mcaptcha__token" || lxb_dom_element_has_attribute(in, reinterpret_cast<const lxb_char_t *>("disabled"), 8))
+                continue;
+            std::string type = lowercase(attribute(in, "type").value_or("text"));
+            if (type == "submit" || type == "button" || type == "image" || type == "reset" || type == "file")
+                continue;
+            if (type == "checkbox" || type == "radio")
+            {
+                if (!lxb_dom_element_has_attribute(in, reinterpret_cast<const lxb_char_t *>("checked"), 7))
+                    continue;
+                fields.emplace_back(name, attribute(in, "value").value_or("on"));
+                continue;
+            }
+            fields.emplace_back(name, attribute(in, "value").value_or(""));
+        }
+        lxb_dom_collection_destroy(inputs, true);
+        lxb_dom_collection_t *textareas = doc.getElementsByTag("textarea", form_node);
+        for (size_t i = 0; i < lxb_dom_collection_length(textareas); i++)
+        {
+            lxb_dom_element_t *ta = lxb_dom_collection_element(textareas, i);
+            std::string name = attribute(ta, "name").value_or("");
+            if (name.empty())
+                continue;
+            size_t len = 0;
+            lxb_char_t *text = lxb_dom_node_text_content(lxb_dom_interface_node(ta), &len);
+            fields.emplace_back(name, text ? std::string(reinterpret_cast<const char *>(text), len) : std::string());
+            if (text)
+                lxb_dom_document_destroy_text(lxb_dom_interface_node(ta)->owner_document, text);
+        }
+        lxb_dom_collection_destroy(textareas, true);
+
+        // A missing action means "this page"; a missing method means GET
+        std::string action = resolveURL(page_url, attribute(form_element, "action").value_or(""));
+        std::string method = lowercase(attribute(form_element, "method").value_or("get"));
+
+        std::string token = passmCaptcha(gpu, widget);
+        fields.emplace_back("mcaptcha__token", token);
+
+        std::string form_body;
+        for (const auto &[name, value] : fields)
+        {
+            if (!form_body.empty())
+                form_body += '&';
+            form_body += form_urlencode(name) + "=" + form_urlencode(value);
+        }
+
+        cpr::Response submitResponse;
+        if (method == "post")
+        {
+            submitResponse = post(action, form_body, "application/x-www-form-urlencoded");
+        }
+        else
+        {
+            // GET replaces the action's query string with the form data
+            CurlUrl u;
+            u.set(CURLUPART_URL, action.c_str());
+            u.set(CURLUPART_QUERY, form_body.c_str());
+            submitResponse = get(u.get(CURLUPART_URL).value_or(action));
+        }
+        if (submitResponse.status_code >= 400)
+            throw HTTPException(std::format("Form submission to {} returned HTTP {}: {}", submitResponse.url.str(), submitResponse.status_code, submitResponse.text.substr(0, 500)));
+        return submitResponse;
+    }
+}

@@ -1,22 +1,26 @@
 #include <htmldocument.h>
 
-HTMLDocument::HTMLDocument(std::string text) : html_text(text), document(nullptr), status() {
+HTMLDocument::HTMLDocument(std::string text) : status(), document(nullptr), html_text(std::move(text)) {
     document = lxb_html_document_create();
     if (document == nullptr) { throw Exception("Failed to create HTML document"); }
     status = lxb_html_document_parse(document, reinterpret_cast<const lxb_char_t*>(html_text.c_str()), html_text.size());
-    if (status != LXB_STATUS_OK) { throw Exception("Failed to parse HTML document"); }
+    // The destructor does not run when a constructor throws, so free the document here
+    if (status != LXB_STATUS_OK) { lxb_html_document_destroy(document); throw Exception("Failed to parse HTML document"); }
 }
-HTMLDocument::HTMLDocument(cpr::Response res) : html_text(), document(nullptr), status() {
+HTMLDocument::HTMLDocument(const cpr::Response& res) : status(), document(nullptr), html_text() {
     if (!res.header.contains("Content-Type")) { throw Exception("Response does not set 'Content-Type' header"); }
-    if (!res.header["Content-Type"].starts_with("text/html")) { throw Exception("Response does not contain HTML text"); }
+    if (!res.header.at("Content-Type").starts_with("text/html")) { throw Exception("Response does not contain HTML text"); }
     html_text = res.text;
     document = lxb_html_document_create();
     if (document == nullptr) { throw Exception("Failed to create HTML document"); }
     status = lxb_html_document_parse(document, reinterpret_cast<const lxb_char_t*>(html_text.c_str()), html_text.size());
-    if (status != LXB_STATUS_OK) { throw Exception("Failed to parse HTML document"); }
+    if (status != LXB_STATUS_OK) { lxb_html_document_destroy(document); throw Exception("Failed to parse HTML document"); }
 }
 HTMLDocument::~HTMLDocument() {
     lxb_html_document_destroy(document);
+}
+lxb_dom_node_t* HTMLDocument::root() {
+    return lxb_dom_interface_node(document);
 }
 lxb_dom_node_t* HTMLDocument::body() {
     return reinterpret_cast<lxb_dom_node_t*>(document->body);

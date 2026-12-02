@@ -17,9 +17,13 @@ public:
     class Exception : public std::runtime_error { using std::runtime_error::runtime_error; };
 
     HTMLDocument(std::string text);
-    HTMLDocument(cpr::Response res);
+    HTMLDocument(const cpr::Response& res);
     ~HTMLDocument();
+    // Owns a raw lexbor document: copying would double-free it
+    HTMLDocument(const HTMLDocument&) = delete;
+    HTMLDocument& operator=(const HTMLDocument&) = delete;
 
+    lxb_dom_node_t* root();
     lxb_dom_node_t* body();
     lxb_dom_node_t* head();
     lxb_dom_node_t* getElementById(const std::string& id, lxb_dom_node_t* section);

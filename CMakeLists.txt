@@ -44,6 +44,13 @@ list(FILTER LIB_SOURCES EXCLUDE REGEX "/src/main\\.cpp$")
 add_library(RedPoWCore STATIC ${LIB_SOURCES} ${HEADERS})
 target_include_directories(RedPoWCore PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(RedPoWCore PUBLIC CUDA::cudart cpr::cpr lexbor::lexbor_static)
+#target_compile_options(RedPoWCore PRIVATE 
+#    $<$<COMPILE_LANGUAGE:C,CXX>:-fsanitize=address,undefined>
+#)
+#target_link_options(RedPoWCore PRIVATE 
+#    $<HOST_LINK:-fsanitize=address,undefined>
+#)
+
 
 add_executable(RedPoW ${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp)
 target_link_libraries(RedPoW PRIVATE RedPoWCore)
