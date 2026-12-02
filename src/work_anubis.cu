@@ -144,7 +144,7 @@ __global__ void k_work_js(
     size_t stride = THREAD_COUNT_IN_GRID_1D;
 
     for (uint64_t nonce = thread_id; nonce <= d_num_nonces; nonce += stride) {
-        if (__ldcg(d_found_flag)) { // the __ldcg intrinsic generates a load that bypasses the L1 cache, and prevents stale values from being read.
+        if (*reinterpret_cast<volatile int*>(d_found_flag)) { // volatile: a real L2 load each iteration. A plain __ldcg is NOT volatile, so -O3 hoists it out of the loop and the found-flag update from other threads is never seen (each thread then keeps hashing until it finds its own solution).
             return;
         }
 
@@ -176,7 +176,7 @@ __global__ void k_work_wasm(
     size_t stride = THREAD_COUNT_IN_GRID_1D;
 
     for (uint64_t nonce = thread_id; nonce <= d_num_nonces; nonce += stride) {
-        if (__ldcg(d_found_flag)) { // the __ldcg intrinsic generates a load that bypasses the L1 cache, and prevents stale values from being read.
+        if (*reinterpret_cast<volatile int*>(d_found_flag)) { // volatile: a real L2 load each iteration. A plain __ldcg is NOT volatile, so -O3 hoists it out of the loop and the found-flag update from other threads is never seen (each thread then keeps hashing until it finds its own solution).
             return;
         }
 

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(RedPoW VERSION 0.1.0 LANGUAGES C CXX CUDA)
+project(RedPoW VERSION 1.0.0 LANGUAGES C CXX CUDA)
 
 # Fix for CMake 4.3 not having bindings for CMAKE_CUDA_STANDARD 23
 # Hopefully this can be removed on higher CMake versions
@@ -12,6 +12,8 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CUDA_STANDARD 23)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+
+option(ENABLE_CUDA_LINEINFO "Enable line-number information for Nsight profiling" OFF)
 
 # Build for the GPU in this machine unless an architecture is given explicitly,
 # e.g. cmake -DCMAKE_CUDA_ARCHITECTURES=86 ..
@@ -67,6 +69,11 @@ foreach(tgt RedPoWCore RedPoW)
         $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:Debug>>:-G>
         $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<NOT:$<CONFIG:Debug>>>:-lineinfo>
     )
+    if(ENABLE_CUDA_LINEINFO)
+        target_compile_options(${tgt} PRIVATE 
+            $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>
+        )
+    endif()
 endforeach()
 
 # Unit tests (Catch2). Add test files as tests/*.cpp or tests/*.cu.
