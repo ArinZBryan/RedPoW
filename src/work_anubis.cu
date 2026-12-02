@@ -147,7 +147,7 @@ __global__ void k_work_js(
         if (__ldcg(d_found_flag)) { // the __ldcg intrinsic generates a load that bypasses the L1 cache, and prevents stale values from being read.
             return;
         }
-        
+
         struct sha256state hash;
         if (d_unit_of_work_js(d_remaining_seed, nonce, *d_partial_state, d_bits_hashed_so_far, d_difficulty, hash)) {
             int someones_already_found_it = atomicCAS(d_found_flag, false, true);
@@ -179,7 +179,7 @@ __global__ void k_work_wasm(
         if (__ldcg(d_found_flag)) { // the __ldcg intrinsic generates a load that bypasses the L1 cache, and prevents stale values from being read.
             return;
         }
-        
+
         struct sha256state hash;
         if (d_unit_of_work_wasm(d_remaining_seed, static_cast<uint32_t>(nonce), *d_partial_state, d_bits_hashed_so_far, d_difficulty, d_nonce_is_little_endian, hash)) {
             int someones_already_found_it = atomicCAS(d_found_flag, false, true);
@@ -192,7 +192,7 @@ __global__ void k_work_wasm(
     }
 }
 
-std::optional<AnubisResult> do_anubis_js_singlethreaded_cpu(const std::span<uint8_t>& seed, uint64_t nonce_max, uint32_t difficulty) {
+std::optional<AnubisResult> do_anubis_js_singlethreaded_cpu(const std::span<uint8_t>& seed, uint32_t difficulty) {
     size_t seed_byte_length = seed.end() - seed.begin();
     
     size_t n_full_chunks = seed_byte_length / 64;
@@ -204,10 +204,10 @@ std::optional<AnubisResult> do_anubis_js_singlethreaded_cpu(const std::span<uint
 
     unsigned char hash[32] = {0};
 
-    for (uint64_t nonce = 0; nonce <= nonce_max; nonce++) {
+    for (uint64_t nonce = 0; ; nonce++) {
         hasher = saved_state;
         hasher.Write(reinterpret_cast<const unsigned char*>(seed.data() + n_full_chunks * 64), bytes_in_last_chunk);
-        
+
         cuda::std::array<uint8_t, 20> digitbuf = cuda::std::array<uint8_t, 20>();
 
         size_t digits = 1;
@@ -224,12 +224,13 @@ std::optional<AnubisResult> do_anubis_js_singlethreaded_cpu(const std::span<uint
         if (hash_countl_zero(hash) >= difficulty) {
             return AnubisResult{ nonce, std::to_array(hash) };
         }
+        if (nonce == UINT64_MAX) break; // whole 64-bit space searched without a solution
     }
 
     return std::nullopt;
 }
 
-std::optional<AnubisResult> do_anubis_js_gpu(const std::span<uint8_t>& seed, uint64_t nonce_max, uint32_t difficulty) {
+std::optional<AnubisResult> do_anubis_js_gpu(const std::span<uint8_t>& seed, uint32_t difficulty) {
     size_t seed_byte_length = seed.end() - seed.begin();
     
     size_t n_full_chunks = seed_byte_length / 64;
@@ -257,7 +258,7 @@ std::optional<AnubisResult> do_anubis_js_gpu(const std::span<uint8_t>& seed, uin
 
     k_work_js<<<params.first, params.second>>>(
         d_remaining_seed,
-        nonce_max,
+        UINT64_MAX, // search the full 64-bit nonce space; the found-flag stops the grid early
         d_partial_state,
         n_full_chunks * 64 * 8,
         difficulty,
@@ -282,7 +283,7 @@ std::optional<AnubisResult> do_anubis_js_gpu(const std::span<uint8_t>& seed, uin
     return result;
 }
 
-std::optional<AnubisResult> do_anubis_wasm_singlethreaded_cpu(const std::span<uint8_t>& seed, uint32_t nonce_max, uint32_t difficulty) {
+std::optional<AnubisResult> do_anubis_wasm_singlethreaded_cpu(const std::span<uint8_t>& seed, uint32_t difficulty) {
     size_t seed_byte_length = seed.end() - seed.begin();
     bool nonce_is_little_endian = seed.empty() ? false : seed[seed.size() - 1] >= 128;
     size_t n_full_chunks = seed_byte_length / 64;
@@ -294,7 +295,9 @@ std::optional<AnubisResult> do_anubis_wasm_singlethreaded_cpu(const std::span<ui
 
     unsigned char hash[32] = {0};
 
-    for (uint64_t nonce = 0; nonce <= nonce_max; nonce++) {
+    // Only the low 4 bytes of the nonce enter the hash, so there are 2^32 distinct inputs;
+    // searching past UINT32_MAX would just repeat them. That is the whole search space.
+    for (uint64_t nonce = 0; nonce <= UINT32_MAX; nonce++) {
         hasher = saved_state;
         hasher.Write(reinterpret_cast<const unsigned char*>(seed.data() + n_full_chunks * 64), bytes_in_last_chunk);
 
@@ -310,7 +313,7 @@ std::optional<AnubisResult> do_anubis_wasm_singlethreaded_cpu(const std::span<ui
     return std::nullopt;
 }
 
-std::optional<AnubisResult> do_anubis_wasm_gpu(const std::span<uint8_t>& seed, uint32_t nonce_max, uint32_t difficulty) {
+std::optional<AnubisResult> do_anubis_wasm_gpu(const std::span<uint8_t>& seed, uint32_t difficulty) {
     size_t seed_byte_length = seed.end() - seed.begin();
     bool nonce_is_little_endian = seed.empty() ? false : seed[seed.size() - 1] >= 128;
 
@@ -339,7 +342,7 @@ std::optional<AnubisResult> do_anubis_wasm_gpu(const std::span<uint8_t>& seed, u
 
     k_work_wasm<<<params.first, params.second>>>(
         d_remaining_seed,
-        nonce_max,
+        UINT32_MAX, // only the low 4 bytes of the nonce enter the hash: 2^32 distinct inputs, past which it repeats
         d_partial_state,
         n_full_chunks * 64 * 8,
         difficulty,

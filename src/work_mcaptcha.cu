@@ -20,7 +20,7 @@ constexpr __uint128_t threshold(uint32_t difficultyFactor) {
 	return uint128_max - (uint128_max / difficultyFactor);
 }
 
-std::optional<mCaptchaResult> do_mCaptcha_singlethreaded_cpu(std::u8string_view salt, std::u8string_view phrase, uint32_t difficulty, uint64_t nonce_max) {
+std::optional<mCaptchaResult> do_mCaptcha_singlethreaded_cpu(std::u8string_view salt, std::u8string_view phrase, uint32_t difficulty) {
     assert(phrase.size() == 32);    // mCaptcha enforces that the phrase is a 32-character utf-8 alphanumeric string
 
     if (difficulty == 0) { return std::nullopt; }
@@ -37,7 +37,8 @@ std::optional<mCaptchaResult> do_mCaptcha_singlethreaded_cpu(std::u8string_view 
 
     uint64_t nonce = 0;
     __uint128_t s = 0;
-    for (nonce = 1; nonce != 0 && nonce <= nonce_max; nonce++) {
+    // Search the whole 64-bit space; `nonce != 0` stops the loop if it ever wraps around.
+    for (nonce = 1; nonce != 0; nonce++) {
         hasher = saved_state;
         cuda::std::array<uint8_t, 20> digitbuf = cuda::std::array<uint8_t, 20>();
 
@@ -123,7 +124,7 @@ __global__ void k_work(
         if (__ldcg(d_found_flag)) { // the __ldcg intrinsic generates a load that bypasses the L1 cache, and prevents stale values from being read.
             return;
         }
-        
+
         std::optional<__uint128_t> work_result = d_unit_of_work(d_remaining_seed, nonce, *d_partial_state, d_bits_hashed_so_far, d_target);
         if (work_result.has_value()) {
             int someones_already_found_it = atomicCAS(d_found_flag, false, true);
@@ -137,7 +138,7 @@ __global__ void k_work(
 
 
 
-std::optional<struct mCaptchaResult> do_mCaptcha_gpu(std::u8string_view salt, std::u8string_view phrase, uint32_t difficulty, uint64_t nonce_max) {
+std::optional<struct mCaptchaResult> do_mCaptcha_gpu(std::u8string_view salt, std::u8string_view phrase, uint32_t difficulty) {
     assert(phrase.size() == 32);    // mCaptcha enforces that the phrase is a 32-character utf-8 alphanumeric string
     if (difficulty == 0) { return std::nullopt; }
 
@@ -174,7 +175,7 @@ std::optional<struct mCaptchaResult> do_mCaptcha_gpu(std::u8string_view salt, st
 
     k_work<<<params.first, params.second>>>(
         d_remaining_seed,
-        nonce_max,
+        UINT64_MAX, // search the full 64-bit nonce space; the found-flag stops the grid early
         d_partial_state,
         no_full_chunks * 64 * 8,
         target,

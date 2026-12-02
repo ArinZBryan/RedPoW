@@ -413,9 +413,9 @@ namespace mcaptcha
         const auto t0 = std::chrono::high_resolution_clock::now();
         std::optional<mCaptchaResult> result;
         if (gpu)
-            result = do_mCaptcha_gpu(cs.salt, cs.string, cs.difficulty_factor, UINT64_MAX);
+            result = do_mCaptcha_gpu(cs.salt, cs.string, cs.difficulty_factor);
         else
-            result = do_mCaptcha_singlethreaded_cpu(cs.salt, cs.string, cs.difficulty_factor, UINT64_MAX);
+            result = do_mCaptcha_singlethreaded_cpu(cs.salt, cs.string, cs.difficulty_factor);
         const auto t1 = std::chrono::high_resolution_clock::now();
         solve_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
         if (!result.has_value())

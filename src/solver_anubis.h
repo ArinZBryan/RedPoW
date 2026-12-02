@@ -50,7 +50,6 @@ class AnubisSolver : public batch::Job {
     std::string public_url;
     bool is_wasm = false;              // sha256 scheme vs. fast/slow
     std::vector<uint8_t> seed_bytes;
-    uint64_t nonce_max = 0;
     uint32_t difficulty_bits = 0;
 
     // Solve outputs, filled by solve().

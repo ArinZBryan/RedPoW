@@ -409,13 +409,11 @@ namespace anubis
             is_wasm = false;
             seed_bytes.assign(challenge_specification.challenge.randomData.begin(),
                               challenge_specification.challenge.randomData.end());
-            nonce_max = UINT64_MAX;
             difficulty_bits = 4 * challenge_specification.rules.difficulty;
             break;
         case Algorithm::sha256:
             is_wasm = true;
             seed_bytes = hexToBytes(challenge_specification.challenge.randomData);
-            nonce_max = UINT32_MAX;
             difficulty_bits = challenge_specification.rules.difficulty;
             break;
         default:
@@ -481,13 +479,13 @@ namespace anubis
         std::optional<AnubisResult> result;
         if (!is_wasm)
         {
-            result = gpu ? do_anubis_js_gpu(seed_span, nonce_max, difficulty_bits)
-                         : do_anubis_js_singlethreaded_cpu(seed_span, nonce_max, difficulty_bits);
+            result = gpu ? do_anubis_js_gpu(seed_span, difficulty_bits)
+                         : do_anubis_js_singlethreaded_cpu(seed_span, difficulty_bits);
         }
         else
         {
-            result = gpu ? do_anubis_wasm_gpu(seed_span, static_cast<uint32_t>(nonce_max), difficulty_bits)
-                         : do_anubis_wasm_singlethreaded_cpu(seed_span, static_cast<uint32_t>(nonce_max), difficulty_bits);
+            result = gpu ? do_anubis_wasm_gpu(seed_span, difficulty_bits)
+                         : do_anubis_wasm_singlethreaded_cpu(seed_span, difficulty_bits);
         }
         const auto t1 = std::chrono::high_resolution_clock::now();
         solve_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
