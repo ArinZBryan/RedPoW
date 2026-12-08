@@ -408,6 +408,13 @@ namespace mcaptcha
         }
     }
 
+    batch::Traffic mCaptchaSolver::trafficClass() const
+    {
+        // step 0 = GET the form page, step 4 = submit the form: both hit the protected resource.
+        // step 1 = POST /pow/config, step 3 = POST /pow/verify: the mCaptcha challenge round-trip.
+        return (step == 0 || step == 4) ? batch::Traffic::Protected : batch::Traffic::Challenge;
+    }
+
     void mCaptchaSolver::solve(bool gpu)
     {
         const auto t0 = std::chrono::high_resolution_clock::now();
@@ -448,8 +455,70 @@ namespace mcaptcha
         return final_response;
     }
 
+    ConfigTarget mCaptchaSolver::fetchConfigTarget()
+    {
+        // One-shot: fetch the form page and parse out the widget, then stop. ingestPage() fills
+        // `config_url` and `widget.sitekey`; we never request a challenge or solve.
+        (void)prepareRequest();            // step 0 configures the GET of the form page
+        cpr::Response page = session->Get();
+        ingestPage(page);
+        return ConfigTarget{config_url, std::format(R"({{"key":"{}"}})", widget.sitekey)};
+    }
+
+    namespace
+    {
+        // A batch::Job that performs a single POST to the mCaptcha config endpoint and nothing else.
+        // No challenge is solved and no response is validated: it exists to hit the endpoint as fast
+        // as the engine's concurrent network driver allows.
+        class ConfigFloodJob : public batch::Job
+        {
+            std::string url;
+            std::string body;
+            int step = 0; // 0 = POST config, 1 = done
+
+        public:
+            ConfigFloodJob(std::string url, std::string body) : url(std::move(url)), body(std::move(body))
+            {
+                session = std::make_shared<cpr::Session>();
+                session->SetHeader(cpr::Header{
+                    {"User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36"},
+                    {"Accept", "*/*"},
+                    {"Accept-Encoding", "gzip"},
+                    {"Content-Type", "application/json"}});
+                session->SetAcceptEncoding(cpr::AcceptEncoding{});
+            }
+
+            batch::Stage stage() const override { return step == 0 ? batch::Stage::Request : batch::Stage::Done; }
+
+            cpr::MultiPerform::HttpMethod prepareRequest() override
+            {
+                session->SetUrl(cpr::Url{url});
+                session->SetBody(cpr::Body{body});
+                return cpr::MultiPerform::HttpMethod::POST_REQUEST;
+            }
+
+            void handleResponse(cpr::Response &resp) override
+            {
+                // Any HTTP response counts as a completed hit — we measure how fast the endpoint can
+                // be reached, not whether the challenge is usable (a 4xx such as "exists" is still the
+                // server responding). Only a transport-level failure counts as a failure.
+                if (resp.error)
+                    throw std::runtime_error(std::format("POST {} failed: {}", url, resp.error.message));
+                success = true;
+                step = 1;
+            }
+
+            void solve(bool) override {} // never reached: the job has no Solve stage
+        };
+    }
+
     std::unique_ptr<batch::Job> makeJob(const std::string &page_url)
     {
         return std::make_unique<mCaptchaSolver>(page_url);
+    }
+
+    std::unique_ptr<batch::Job> makeConfigFloodJob(const ConfigTarget &target)
+    {
+        return std::make_unique<ConfigFloodJob>(target.url, target.body);
     }
 }

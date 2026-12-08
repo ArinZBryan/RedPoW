@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <array>
 #include <memory>
+#include <atomic>
 #include <cpr/cpr.h>
 #include <vendor/simdjson/simdjson.h>
 #include <lexbor/dom/dom.h>
@@ -12,6 +13,10 @@
 #include <work_anubis.h>
 
 namespace anubis {
+
+// The browser User-Agent the solver sends by default (what --ua-default selects for the bypass test).
+inline constexpr const char* kBrowserUserAgent =
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36";
 
 enum class Algorithm { unset = 0, fast, slow, sha256, argon2id, hashx, metarefresh, preact };
 struct Rules { Algorithm algorithm{}; uint32_t difficulty{}; };
@@ -59,6 +64,10 @@ class AnubisSolver : public batch::Job {
     // Submit output.
     cpr::Cookies pass_cookies;
 
+    // argon2id flood setup state (filled by probeChallenge()).
+    cpr::Cookies probe_cookies;   // verification cookie(s) from the challenge page, replayed on forged submissions
+    std::string redir_cached;     // precomputed redirect target so buildFakePassURL() cannot throw
+
     simdjson::ondemand::document scriptElementToJsonDocument(lxb_dom_node_t* e);
     std::string getStringFromTextNode(lxb_dom_node_t* text_node);
     void parseChallengeSpecFromTextNode(lxb_dom_node_t* text_node);
@@ -88,9 +97,41 @@ public:
 
     // Single-run convenience path: run the whole flow synchronously and return the pass cookies.
     cpr::Cookies accessProtectedResource(bool gpu);
+
+    // --- argon2id flood attack ---
+    // GET the protected page once (with the browser User-Agent) and classify it:
+    //   Algorithm::unset  -> not a challenge (the request was let through / redirected)
+    //   otherwise          -> the challenge's algorithm; the fields needed to forge pass-challenge
+    //                         URLs and the verification cookie are retained for buildFakePassURL().
+    // Throws HTTPException on a transport error.
+    Algorithm probeChallenge();
+
+    // Verification cookie(s) set by the last probeChallenge(), to replay on forged submissions.
+    cpr::Cookies challengeCookies() const;
+
+    // Build a pass-challenge URL for an (untested) nonce with a bogus response hash — same URL
+    // format as the WASM submit. Precondition: probeChallenge() returned a real challenge.
+    std::string buildFakePassURL(uint64_t nonce);
 };
 
 // Factory for the batch engine.
 std::unique_ptr<batch::Job> makeJob(const std::string& protected_url);
+
+// Factory for the user-agent bypass attack: a batch::Job that GETs the protected URL once with the
+// given User-Agent (empty => no User-Agent header) and classifies the response. A request is "let
+// through" (job success) when the response is NOT an Anubis challenge page; when it IS a challenge,
+// `challenged` is incremented and the job is marked unsuccessful (so it does not rely on the bypass
+// actually happening). Transport/HTTP errors also mark the job unsuccessful but do not touch
+// `challenged`, so: challenged = *challenged, errors = failed - *challenged, let_through = succeeded.
+std::unique_ptr<batch::Job> makeUaBypassJob(const std::string& protected_url,
+                                            const std::string& user_agent,
+                                            std::shared_ptr<std::atomic<uint64_t>> challenged);
+
+// Human-readable name of an Anubis challenge algorithm (for diagnostics).
+const char* algorithmName(Algorithm algorithm);
+
+// Factory for the argon2id flood: a batch::Job that GETs one forged pass-challenge URL (carrying the
+// verification cookie) and counts it as sent regardless of the server's (expected) rejection.
+std::unique_ptr<batch::Job> makeArgonFloodJob(const std::string& pass_url, const cpr::Cookies& cookies);
 
 }

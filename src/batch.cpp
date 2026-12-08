@@ -1,5 +1,7 @@
 #include <batch.h>
 
+#include <curl/curl.h>
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -22,6 +24,28 @@ double secondsSince(clock::time_point t0) {
     return std::chrono::duration<double>(clock::now() - t0).count();
 }
 } // namespace
+
+std::string humanBytes(unsigned long long bytes) {
+    const double b = static_cast<double>(bytes);
+    if (b >= 1024.0 * 1024.0 * 1024.0) return std::format("{:.2f} GiB", b / (1024.0 * 1024.0 * 1024.0));
+    if (b >= 1024.0 * 1024.0) return std::format("{:.2f} MiB", b / (1024.0 * 1024.0));
+    if (b >= 1024.0) return std::format("{:.2f} KiB", b / 1024.0);
+    return std::format("{} B", bytes);
+}
+
+uint64_t requestBytesSent(cpr::Session& session) {
+    CURL* h = session.GetCurlHolder()->handle;
+    if (h == nullptr)
+        return 0;
+    uint64_t total = 0;
+    long request_size = 0; // request line + headers actually sent (sums followed redirects)
+    if (curl_easy_getinfo(h, CURLINFO_REQUEST_SIZE, &request_size) == CURLE_OK && request_size > 0)
+        total += static_cast<uint64_t>(request_size);
+    curl_off_t upload = 0; // request body bytes uploaded
+    if (curl_easy_getinfo(h, CURLINFO_SIZE_UPLOAD_T, &upload) == CURLE_OK && upload > 0)
+        total += static_cast<uint64_t>(upload);
+    return total;
+}
 
 Metrics run(const Options& opts, const JobFactory& factory) {
     Metrics m;
@@ -136,8 +160,17 @@ Metrics run(const Options& opts, const JobFactory& factory) {
             enum class Next { Net, Solve, Fin };
             std::vector<std::pair<Job*, Next>> routed;
             routed.reserve(group.size());
+            unsigned long long bytes_challenge = 0;
+            unsigned long long bytes_protected = 0;
             for (size_t i = 0; i < group.size(); i++) {
                 Job* p = group[i];
+                // Account the bytes just sent before handleResponse() advances the job's step (so
+                // trafficClass() still reflects the request that was performed).
+                const uint64_t sent = requestBytesSent(*p->session);
+                if (p->trafficClass() == Traffic::Protected)
+                    bytes_protected += sent;
+                else
+                    bytes_challenge += sent;
                 try {
                     if (i >= responses.size())
                         throw std::runtime_error("network driver returned fewer responses than requests");
@@ -159,6 +192,8 @@ Metrics run(const Options& opts, const JobFactory& factory) {
                 std::lock_guard<std::mutex> lk(mtx);
                 m.net_busy_seconds += busy;
                 m.requests += group.size();
+                m.bytes_challenge += bytes_challenge;
+                m.bytes_protected += bytes_protected;
                 for (auto& [p, next] : routed) {
                     switch (next) {
                         case Next::Net:   netQ.push_back(p); break;
@@ -270,6 +305,9 @@ void Metrics::print(std::ostream& os) const {
     os << std::format("throughput    : {:.1f} successful accesses/s\n", throughput);
     os << std::format("network       : {} requests, avg latency {:.1f} ms, driver busy {:.1f}% of wall\n",
                       requests, avg_latency_ms, net_util * 100.0);
+    os << std::format("bytes sent    : {} total (challenge {}, protected resource {})\n",
+                      humanBytes(bytes_challenge + bytes_protected),
+                      humanBytes(bytes_challenge), humanBytes(bytes_protected));
     os << std::format("solver        : {} solves, avg {:.1f} ms, {} thread(s), utilisation {:.1f}%\n",
                       solves, avg_solve_ms, solve_threads, solver_util * 100.0);
     os << std::format("hash rate     : ~{} per solver-second ({} hashes examined, approx = winning nonce)\n",

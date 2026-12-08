@@ -38,6 +38,12 @@ namespace mcaptcha {
         std::string sitekey;
     };
 
+    // Target for the "config flood" mode: the PoW config endpoint and the JSON body to POST to it.
+    struct ConfigTarget {
+        std::string url;
+        std::string body;
+    };
+
     simdjson::error_code tag_invoke(simdjson::deserialize_tag, auto &val, ChallengeSpecification &out) noexcept;
 
     simdjson::error_code tag_invoke(simdjson::deserialize_tag, auto &val, PassResult &out) noexcept;
@@ -92,11 +98,20 @@ namespace mcaptcha {
         cpr::MultiPerform::HttpMethod prepareRequest() override;
         void handleResponse(cpr::Response& resp) override;
         void solve(bool gpu) override;
+        batch::Traffic trafficClass() const override;
 
         // Single-run convenience path: run the whole flow synchronously, return the final response.
         cpr::Response submitProtectedForm(bool gpu);
+
+        // Fetch the form page once and return the PoW config endpoint + request body, without
+        // requesting a challenge or solving anything. Used to set up the config-flood mode.
+        ConfigTarget fetchConfigTarget();
     };
 
     // Factory for the batch engine.
     std::unique_ptr<batch::Job> makeJob(const std::string& page_url);
+
+    // Factory for a batch::Job that only POSTs to the mCaptcha config endpoint (no solve, no
+    // verify) — used to hit the endpoint as fast as possible.
+    std::unique_ptr<batch::Job> makeConfigFloodJob(const ConfigTarget& target);
 }

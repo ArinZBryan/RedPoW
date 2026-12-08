@@ -38,6 +38,19 @@ enum class Stage {
     Done,    // the job has finished (see `success`)
 };
 
+// What a given request's uploaded bytes count towards in the report.
+enum class Traffic {
+    Challenge, // fetching the challenge or returning a solution (passing/attacking the PoW)
+    Protected, // a request to the protected resource itself
+};
+
+// Bytes sent on the wire by the most recent request on `session` (request line + headers, including
+// any followed redirects, plus the uploaded body). Reads libcurl's getinfo on the session's handle.
+uint64_t requestBytesSent(cpr::Session& session);
+
+// Format a byte count as B / KiB / MiB / GiB for reports.
+std::string humanBytes(unsigned long long bytes);
+
 class Job {
 public:
     // The job's own session (own cookie jar, own curl easy handle, own connection cache).
@@ -71,6 +84,12 @@ public:
     // Precondition: stage() == Solve. Run the proof-of-work solver (no network). `gpu`
     // selects the accelerated path. Throw std::exception on failure.
     virtual void solve(bool gpu) = 0;
+
+    // What the request that was just performed counts towards, for the byte report. Consulted by the
+    // engine right after the request completes (before handleResponse advances the job's state), so
+    // it should reflect the request just sent. Defaults to Challenge; override where a request hits
+    // the protected resource.
+    virtual Traffic trafficClass() const { return Traffic::Challenge; }
 };
 
 using JobFactory = std::function<std::unique_ptr<Job>()>;
@@ -96,6 +115,10 @@ struct Metrics {
     unsigned long requests = 0;         // total HTTP requests issued
     double request_elapsed_sum = 0.0;   // sum of per-request latencies (seconds)
     double net_busy_seconds = 0.0;      // time the network driver spent inside MultiPerform
+
+    // Bytes sent to the server (request line + headers + body), split by what they were for.
+    unsigned long long bytes_challenge = 0; // fetching the challenge / returning solutions
+    unsigned long long bytes_protected = 0; // requests to the protected resource
 
     // Solver
     unsigned long solves = 0;           // total solve() calls
