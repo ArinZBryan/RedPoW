@@ -109,18 +109,22 @@ __device__ std::optional<__uint128_t> d_unit_of_work(cuda::std::span<const uint8
 
 
 __global__ void k_work(
-    cuda::std::span<const uint8_t> d_remaining_seed, 
-    uint64_t d_num_nonces, 
-    struct sha256state* d_partial_state, 
-    size_t d_bits_hashed_so_far, 
-    __uint128_t d_target, 
+    cuda::std::span<const uint8_t> d_remaining_seed,
+    uint64_t d_nonce_begin,
+    uint64_t d_nonce_end,
+    struct sha256state* d_partial_state,
+    size_t d_bits_hashed_so_far,
+    __uint128_t d_target,
     int* d_found_flag,
     struct mCaptchaResult* d_found_nonce
 ) {
     size_t thread_id = THREAD_ID_1D;
     size_t stride = THREAD_COUNT_IN_GRID_1D;
 
-    for (uint64_t nonce = thread_id + 1; nonce <= d_num_nonces; nonce += stride) {
+    // One launch covers the half-open window [d_nonce_begin, d_nonce_end). With a window of exactly
+    // one grid's worth of nonces, each thread checks a single nonce and the whole window is covered
+    // densely; the host advances the window between launches (a device-wide barrier).
+    for (uint64_t nonce = d_nonce_begin + thread_id; nonce < d_nonce_end; nonce += stride) {
         if (*reinterpret_cast<volatile int*>(d_found_flag)) { // volatile: a real L2 load each iteration. A plain __ldcg is NOT volatile, so -O3 hoists it out of the loop and the found-flag update from other threads is never seen (each thread then keeps hashing until it finds its own solution).
             return;
         }
@@ -166,32 +170,42 @@ std::optional<struct mCaptchaResult> do_mCaptcha_gpu(std::u8string_view salt, st
     if (bytes_in_last_chunk > 0)
         cudaMemcpy(d_remaining_seed_buf, &hasher.buf, bytes_in_last_chunk, cudaMemcpyHostToDevice);
     cudaMemcpy(d_partial_state, &hasher.s, sizeof(struct sha256state), cudaMemcpyHostToDevice);
-    cudaMemset(d_found_flag, 0, sizeof(int));
 
     auto d_remaining_seed = cuda::std::span<const uint8_t>(d_remaining_seed_buf, bytes_in_last_chunk);
 
     // Launch parameters depend only on the kernel, so compute them once.
     static const std::pair<int, int> params = getBestBigKernelLaunchParams(k_work);
+    const uint64_t window = static_cast<uint64_t>(params.first) * static_cast<uint64_t>(params.second);
 
-    k_work<<<params.first, params.second>>>(
-        d_remaining_seed,
-        UINT64_MAX, // search the full 64-bit nonce space; the found-flag stops the grid early
-        d_partial_state,
-        no_full_chunks * 64 * 8,
-        target,
-        d_found_flag,
-        d_found_result
-    );
-
-    cudaDeviceSynchronize();
-
-    int found = 0;
-    cudaMemcpy(&found, d_found_flag, sizeof(int), cudaMemcpyDeviceToHost);
+    // Search one wave (grid-size nonces) per launch, advancing a base offset on the host. The launch
+    // boundary acts as a device-wide barrier, so every nonce in [base, base + window) is checked
+    // before the next wave starts. A single unbounded launch instead let early-scheduled blocks race
+    // far up their sparse stride sequences while low nonces went unchecked, producing hugely
+    // non-minimal nonces and ~window-times wasted work. mCaptcha nonces are 1-based, so base starts at 1.
     std::optional<struct mCaptchaResult> result = std::nullopt;
-    if (found) {
-        struct mCaptchaResult r;
-        cudaMemcpy(&r, d_found_result, sizeof(struct mCaptchaResult), cudaMemcpyDeviceToHost);
-        result = r;
+    for (uint64_t base = 1; ; base += window) {
+        cudaMemset(d_found_flag, 0, sizeof(int));
+        k_work<<<params.first, params.second>>>(
+            d_remaining_seed,
+            base,
+            base + window,
+            d_partial_state,
+            no_full_chunks * 64 * 8,
+            target,
+            d_found_flag,
+            d_found_result
+        );
+        cudaDeviceSynchronize();
+
+        int found = 0;
+        cudaMemcpy(&found, d_found_flag, sizeof(int), cudaMemcpyDeviceToHost);
+        if (found) {
+            struct mCaptchaResult r;
+            cudaMemcpy(&r, d_found_result, sizeof(struct mCaptchaResult), cudaMemcpyDeviceToHost);
+            result = r;
+            break;
+        }
+        if (base + window < base) break; // 64-bit nonce space exhausted (overflow) with no solution
     }
 
     return result;

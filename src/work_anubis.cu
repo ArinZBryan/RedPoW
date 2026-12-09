@@ -131,11 +131,12 @@ __device__ bool d_unit_of_work_wasm(cuda::std::span<const uint8_t> remaining_see
 }
 
 __global__ void k_work_js(
-    cuda::std::span<const uint8_t> d_remaining_seed, 
-    uint64_t d_num_nonces, 
-    struct sha256state* d_partial_state, 
-    size_t d_bits_hashed_so_far, 
-    uint d_difficulty, 
+    cuda::std::span<const uint8_t> d_remaining_seed,
+    uint64_t d_nonce_begin,
+    uint64_t d_nonce_end,
+    struct sha256state* d_partial_state,
+    size_t d_bits_hashed_so_far,
+    uint d_difficulty,
     int* d_found_flag,
     uint64_t* d_found_nonce,
     struct sha256state* d_found_hash
@@ -143,7 +144,9 @@ __global__ void k_work_js(
     size_t thread_id = THREAD_ID_1D;
     size_t stride = THREAD_COUNT_IN_GRID_1D;
 
-    for (uint64_t nonce = thread_id; nonce <= d_num_nonces; nonce += stride) {
+    // One launch covers the half-open window [d_nonce_begin, d_nonce_end); the host advances the base
+    // between launches so each wave is checked densely before the next (see do_anubis_js_gpu).
+    for (uint64_t nonce = d_nonce_begin + thread_id; nonce < d_nonce_end; nonce += stride) {
         if (*reinterpret_cast<volatile int*>(d_found_flag)) { // volatile: a real L2 load each iteration. A plain __ldcg is NOT volatile, so -O3 hoists it out of the loop and the found-flag update from other threads is never seen (each thread then keeps hashing until it finds its own solution).
             return;
         }
@@ -162,11 +165,12 @@ __global__ void k_work_js(
 
 
 __global__ void k_work_wasm(
-    cuda::std::span<const uint8_t> d_remaining_seed, 
-    uint32_t d_num_nonces, 
-    struct sha256state* d_partial_state, 
-    size_t d_bits_hashed_so_far, 
-    uint d_difficulty, 
+    cuda::std::span<const uint8_t> d_remaining_seed,
+    uint64_t d_nonce_begin,
+    uint64_t d_nonce_end,
+    struct sha256state* d_partial_state,
+    size_t d_bits_hashed_so_far,
+    uint d_difficulty,
     bool d_nonce_is_little_endian,
     int* d_found_flag,
     uint64_t* d_found_nonce,
@@ -175,7 +179,9 @@ __global__ void k_work_wasm(
     size_t thread_id = THREAD_ID_1D;
     size_t stride = THREAD_COUNT_IN_GRID_1D;
 
-    for (uint64_t nonce = thread_id; nonce <= d_num_nonces; nonce += stride) {
+    // One launch covers the half-open window [d_nonce_begin, d_nonce_end); the host keeps the window
+    // inside the 2^32 WASM nonce domain and advances it between launches (see do_anubis_wasm_gpu).
+    for (uint64_t nonce = d_nonce_begin + thread_id; nonce < d_nonce_end; nonce += stride) {
         if (*reinterpret_cast<volatile int*>(d_found_flag)) { // volatile: a real L2 load each iteration. A plain __ldcg is NOT volatile, so -O3 hoists it out of the loop and the found-flag update from other threads is never seen (each thread then keeps hashing until it finds its own solution).
             return;
         }
@@ -250,34 +256,43 @@ std::optional<AnubisResult> do_anubis_js_gpu(const std::span<uint8_t>& seed, uin
     if (bytes_in_last_chunk > 0)
         cudaMemcpy(d_remaining_seed_buf, seed.data() + n_full_chunks * 64, bytes_in_last_chunk, cudaMemcpyHostToDevice);
     cudaMemcpy(d_partial_state, &(hasher.s), sizeof(struct sha256state), cudaMemcpyHostToDevice);
-    cudaMemset(d_found_flag, 0, sizeof(int));
 
     auto d_remaining_seed = cuda::std::span<const uint8_t>(d_remaining_seed_buf, bytes_in_last_chunk);
 
     static const std::pair<int, int> params = getBestBigKernelLaunchParams(k_work_js);
+    const uint64_t window = static_cast<uint64_t>(params.first) * static_cast<uint64_t>(params.second);
 
-    k_work_js<<<params.first, params.second>>>(
-        d_remaining_seed,
-        UINT64_MAX, // search the full 64-bit nonce space; the found-flag stops the grid early
-        d_partial_state,
-        n_full_chunks * 64 * 8,
-        difficulty,
-        d_found_flag,
-        d_found_nonce,
-        d_found_hash
-    );
-
-    cudaDeviceSynchronize();
-
-    int found = 0;
-    cudaMemcpy(&found, d_found_flag, sizeof(int), cudaMemcpyDeviceToHost);
+    // One wave (grid-size nonces) per launch, advancing a base on the host; the launch boundary is a
+    // device-wide barrier so each window is checked densely before the next. A single unbounded
+    // launch instead let early blocks race far up their stride sequences, producing non-minimal
+    // nonces and massive wasted work. Nonces are 0-based for the JS scheme.
     std::optional<AnubisResult> result = std::nullopt;
-    if (found) {
-        uint64_t found_nonce = 0;
-        struct sha256state found_hash;
-        cudaMemcpy(&found_nonce, d_found_nonce, sizeof(uint64_t), cudaMemcpyDeviceToHost);
-        cudaMemcpy(&found_hash, d_found_hash, sizeof(struct sha256state), cudaMemcpyDeviceToHost);
-        result = AnubisResult{ found_nonce, state_to_digest(found_hash) };
+    for (uint64_t base = 0; ; base += window) {
+        cudaMemset(d_found_flag, 0, sizeof(int));
+        k_work_js<<<params.first, params.second>>>(
+            d_remaining_seed,
+            base,
+            base + window,
+            d_partial_state,
+            n_full_chunks * 64 * 8,
+            difficulty,
+            d_found_flag,
+            d_found_nonce,
+            d_found_hash
+        );
+        cudaDeviceSynchronize();
+
+        int found = 0;
+        cudaMemcpy(&found, d_found_flag, sizeof(int), cudaMemcpyDeviceToHost);
+        if (found) {
+            uint64_t found_nonce = 0;
+            struct sha256state found_hash;
+            cudaMemcpy(&found_nonce, d_found_nonce, sizeof(uint64_t), cudaMemcpyDeviceToHost);
+            cudaMemcpy(&found_hash, d_found_hash, sizeof(struct sha256state), cudaMemcpyDeviceToHost);
+            result = AnubisResult{ found_nonce, state_to_digest(found_hash) };
+            break;
+        }
+        if (base + window < base) break; // 64-bit nonce space exhausted (overflow) with no solution
     }
 
     return result;
@@ -334,35 +349,45 @@ std::optional<AnubisResult> do_anubis_wasm_gpu(const std::span<uint8_t>& seed, u
     if (bytes_in_last_chunk > 0)
         cudaMemcpy(d_remaining_seed_buf, seed.data() + n_full_chunks * 64, bytes_in_last_chunk, cudaMemcpyHostToDevice);
     cudaMemcpy(d_partial_state, &hasher.s, sizeof(struct sha256state), cudaMemcpyHostToDevice);
-    cudaMemset(d_found_flag, 0, sizeof(int));
 
     auto d_remaining_seed = cuda::std::span<const uint8_t>(d_remaining_seed_buf, bytes_in_last_chunk);
 
     static const std::pair<int, int> params = getBestBigKernelLaunchParams(k_work_wasm);
+    const uint64_t window = static_cast<uint64_t>(params.first) * static_cast<uint64_t>(params.second);
+    // Only the low 4 bytes of the nonce enter the hash, so the search domain is the whole 2^32 range;
+    // once exhausted with no solution the result is empty.
+    constexpr uint64_t domain = 1ULL << 32;
 
-    k_work_wasm<<<params.first, params.second>>>(
-        d_remaining_seed,
-        UINT32_MAX, // only the low 4 bytes of the nonce enter the hash: 2^32 distinct inputs, past which it repeats
-        d_partial_state,
-        n_full_chunks * 64 * 8,
-        difficulty,
-        nonce_is_little_endian,
-        d_found_flag,
-        d_found_nonce,
-        d_found_hash
-    );
-
-    cudaDeviceSynchronize();
-
-    int found = 0;
-    cudaMemcpy(&found, d_found_flag, sizeof(int), cudaMemcpyDeviceToHost);
+    // One wave per launch, advancing a base on the host; the launch boundary is a device-wide barrier
+    // so each window is checked densely before the next (no runaway race up the stride sequences).
     std::optional<AnubisResult> result = std::nullopt;
-    if (found) {
-        uint64_t found_nonce = 0;
-        struct sha256state found_hash;
-        cudaMemcpy(&found_nonce, d_found_nonce, sizeof(uint64_t), cudaMemcpyDeviceToHost);
-        cudaMemcpy(&found_hash, d_found_hash, sizeof(struct sha256state), cudaMemcpyDeviceToHost);
-        result = AnubisResult{ found_nonce, state_to_digest(found_hash) };
+    for (uint64_t base = 0; base < domain; base += window) {
+        cudaMemset(d_found_flag, 0, sizeof(int));
+        const uint64_t end = (base + window < domain) ? base + window : domain; // keep inside 2^32
+        k_work_wasm<<<params.first, params.second>>>(
+            d_remaining_seed,
+            base,
+            end,
+            d_partial_state,
+            n_full_chunks * 64 * 8,
+            difficulty,
+            nonce_is_little_endian,
+            d_found_flag,
+            d_found_nonce,
+            d_found_hash
+        );
+        cudaDeviceSynchronize();
+
+        int found = 0;
+        cudaMemcpy(&found, d_found_flag, sizeof(int), cudaMemcpyDeviceToHost);
+        if (found) {
+            uint64_t found_nonce = 0;
+            struct sha256state found_hash;
+            cudaMemcpy(&found_nonce, d_found_nonce, sizeof(uint64_t), cudaMemcpyDeviceToHost);
+            cudaMemcpy(&found_hash, d_found_hash, sizeof(struct sha256state), cudaMemcpyDeviceToHost);
+            result = AnubisResult{ found_nonce, state_to_digest(found_hash) };
+            break;
+        }
     }
 
     return result;
