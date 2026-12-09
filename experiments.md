@@ -56,11 +56,10 @@
 3. Observe the rate at which the user device's solve times increase after the attack starts.
 
 > Notes:
-> - From a **single IP**, mCaptcha rejects a second outstanding challenge for the same key/IP (`config → "…} exists"`), so a high `-j` wastes most requests and they may not register as fresh visitors. Use low concurrency (`-j 1`, or a small value) so each config completes before the next, and/or drive the flood from multiple source IPs.
+> - A **single IP is sufficient** — mCaptcha does not rate-limit or scale difficulty by IP. Difficulty is a per-sitekey leaky-bucket visitor counter (incremented by every `/pow/config` request regardless of source address; mCaptcha deliberately does not fingerprint clients), so one host floods the counter just as well as many would. Rotating source addresses (e.g. across a /64) would not help and is not needed.
+> - Keep concurrency **low** (`-j 1`, or a small value). The `config → "…} exists"` rejection is **not** an IP/rate limit: it is a collision in mCaptcha's challenge store when the endpoint hands the same challenge string to simultaneous requests. It is avoided by letting each config complete before the next starts (low `-j`), not by changing IP.
 > - Re-run with different user-count thresholds to see difficulty scale.
 > - This test requires the user's mCaptcha page and the flooded endpoint to share the same mCaptcha instance/sitekey.
-
-> Not totally sure how you'd get the config flood to appear as if it is from many IP addresses, ideally, some kind of 'reverse load balancer' would probably do the trick, but if not message me and I'll see if there's anything I can do on my end. - AZB
 
 
 ### Experiment 5: Anubis User-Agent Bypass Surface Map
