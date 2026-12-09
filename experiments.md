@@ -2,11 +2,9 @@
 
 > General notes for every experiment:
 > - Give URLs an explicit scheme (`https://` or `http://`); a bare hostname is not reliably accepted.
-> - Alongside "successful requests/s", use the `bytes sent` line RedPoW now prints
->   (`total (challenge …, protected resource …)`) as a second cost axis: attacker bytes per
->   successful access, split into challenge traffic vs. requests to the protected resource.
-> - Check the `bottleneck:` line to know whether you are measuring the solver, the network, or the
->   server — don't report a rate without saying which was the limit.
+> - Alongside "successful requests/s", use the `bytes sent` line RedPoW now prints (`total (challenge …, protected resource …)`) as a second cost axis: attacker bytes per successful access, split into challenge traffic vs. requests to the protected resource.
+> - Check the `bottleneck:` line to know whether you are measuring the solver, the network, or the server — don't report a rate without saying which was the limit.
+> - Between any two experiments attacking mCaptcha, leave at least the ammount of time in the window configured for counting users. By default this is 30 seconds, but you may have configured it differently.
 
 ### Experiment 1A: Anubis Attacker Cost
 1. **Set the Anubis policy to a solvable algorithm** (`fast`/`slow` → JS, or `sha256` → WASM) and
